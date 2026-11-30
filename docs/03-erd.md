@@ -9,7 +9,7 @@ V4는 users의 선택적 거절 사유 컬럼(rejection_reason)을 추가한다.
 V3 `manager_bootstrap` 운영 테이블을 추가했다(2026-11-10). `id TINYINT PK CHECK(id=1)`, `user_id BIGINT NULL FK users(id)`, `completed_at DATETIME(6) NULL`이며 사용자/완료 시각은 둘 다 NULL 또는 둘 다 NOT NULL이다. 초기 id=1 행을 생성하고 FOR UPDATE로 잠근 뒤 사용자 생성과 완료 기록을 한 트랜잭션으로 커밋한다. 완료 기록은 관리자 비활성화 후에도 보존한다.
 목표 테이블은 업무 17개 + 운영 1개다. Flyway 이력 테이블은 이와 별개의 도구 관리 테이블이다.
 
-현재 구현 범위는 [진행 상태](progress.md)를 따른다. V10은 products와 product_variants를 추가하며 기존 V1~V9와 데이터를 변경하지 않는다.
+현재 구현 범위는 [진행 상태](progress.md)를 따른다. V10은 products/product_variants, V11은 storage_locations를 추가한다. 기존 마이그레이션과 데이터를 변경하지 않는다.
 
 ## 1. 공통 규칙
 
@@ -163,9 +163,10 @@ erDiagram
         string name
         string type
         bigint store_id FK
-        bigint parent_id FK
         boolean active
         datetime created_at
+        datetime updated_at
+        bigint scope_store_id
     }
     STOCK_RECORDS {
         bigint id PK
@@ -411,17 +412,24 @@ V5로 구현했다. 계열에서 가장 작은 ID가 불변 루트이며 계열 
 V10 구현: SKU는 `utf8mb4_0900_bin` 비교로 정규화한 실제 문자열을 고유하게 관리한다. 애플리케이션이 strip/대문자 변환하며 비활성 SKU도 UNIQUE 범위에 포함한다. 색상·사이즈 모두 NULL 가능하다. products(active,id), product_variants(product_id,active,id) 인덱스로 목록/옵션 페이지를 지원한다. 두 테이블 모두 이름/SKU 비어 있음 방지 CHECK와 기본 활성값을 적용한다. SKU·부모 ID는 수정 API와 JPA에서 변경하지 않는다.
 
 
-### 11. `storage_locations` — 내부/공용 창고 및 세부 위치
+### 11. `storage_locations` — 내부/공용 보관 위치 (V11)
 
-| 컬럼 | MySQL 타입(권장) | 제약 | 의미 |
+| 컬럼 | MySQL 타입 | 제약 | 의미 |
 |---|---|---|---|
-| `id` | `BIGINT` | PK NOT NULL | 위치 ID |
-| `name` | `VARCHAR(120)` | NOT NULL | 위치명; 공용 외부창고/143 |
+| `id` | `BIGINT` | PK AUTO_INCREMENT | 위치 ID |
+| `name` | `VARCHAR(120)` | NOT NULL, 비어 있음 방지 CHECK | 위치명 |
 | `type` | `VARCHAR(32)` | NOT NULL | INTERNAL / SHARED_EXTERNAL |
-| `store_id` | `BIGINT` | NULL FK→stores.id | INTERNAL 필수, 공용이면 NULL |
-| `parent_id` | `BIGINT` | NULL FK→storage_locations.id | 선반·구역 부모 |
-| `active` | `BOOLEAN` | NOT NULL DEFAULT TRUE | 활성 여부 |
+| `store_id` | `BIGINT` | NULL FK→stores.id | INTERNAL은 양수 매장 ID 필수, SHARED_EXTERNAL은 NULL |
+| `active` | `BOOLEAN` | NOT NULL DEFAULT TRUE | 위치 자체 활성 여부 |
 | `created_at` | `DATETIME(6)` | NOT NULL | 등록 시각 |
+| `updated_at` | `DATETIME(6)` | NOT NULL | 변경 시각 |
+| `scope_store_id` | `BIGINT` | GENERATED ALWAYS AS (COALESCE(store_id,0)) STORED | 공용 범위의 NULL 중복 허용 방지용 내부 컬럼 |
+
+- `UNIQUE(type,scope_store_id,name)`으로 동일 매장/공용 범위의 이름 중복을 비활성 행까지 포함해 차단한다. MySQL 기본 utf8mb4_0900_ai_ci 비교를 사용한다.
+- MySQL UNIQUE는 NULL을 여러 번 허용하므로 공용 범위를 0으로 계산하는 생성 컬럼을 사용한다. 내부 매장 ID는 CHECK로 양수만 허용한다. 생성 컬럼은 API·엔티티 입력에 노출하지 않는다.
+- CHECK로 유형·매장 조합을 검증하고 FK로 매장 존재를 보장한다. 활성 매장 자격은 서비스의 매장 행 잠금 후 검증한다.
+- 인덱스: `(active,id)`, `(type,active,id)`, `(store_id,active,id)`.
+- 계층 구조와 parent_id는 현재 구현하지 않는다. V11이 공용 외부창고·143 두 행을 한 번 생성하며, Flyway 재실행은 이름/활성 상태 변경을 덮어쓰지 않는다.
 
 ### 12. `stock_records` — 옵션·위치별 마지막 수동 확인값
 
@@ -564,7 +572,7 @@ CREATE UNIQUE INDEX uk_schedule_user_active_date
 | `staff_assignments` | `(support_request_id,status)` | 요청별 배정 인원/상태 |
 | `product_variants` | `UNIQUE (sku)` | SKU 조회 |
 | `product_variants` | `(product_id,active)` | 상품별 옵션 |
-| `storage_locations` | `(type,store_id,active)` | 내부/공용 위치 조회 |
+| `storage_locations` | `(active,id)`, `(type,active,id)`, `(store_id,active,id)` | 활성·유형·매장별 ID 페이지 |
 | `stock_records` | `UNIQUE (product_variant_id,storage_location_id)` | 마지막 확인값 |
 | `stock_check_requests` | `(responsible_store_id,status,requested_at,id)` | 매장 미처리 요청 목록/에스컬레이션 |
 | `stock_check_requests` | `(requested_by,requested_at,id)` | 내 요청 |

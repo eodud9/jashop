@@ -314,14 +314,14 @@ Refresh Token은 HttpOnly/Secure 쿠키에만 제공한다. 2026-11-11 사용자
 | POST | `/products/{id}/variants` | MANAGER | 상품 옵션 등록 |
 | PATCH | `/product-variants/{id}` | MANAGER | 옵션 수정 |
 | GET | `/storage-locations` | STAFF+ | 내부/공용 위치 조회 |
-| GET | `/storage-locations/{id}` | STAFF+ | 위치 상세 [권장] |
+| GET | `/storage-locations/{id}` | STAFF+ | 위치 상세 |
 | POST | `/storage-locations` | MANAGER | 창고/위치 등록 |
-| PATCH | `/storage-locations/{id}` | MANAGER | 이름/활성 상태 변경 [권장] |
+| PATCH | `/storage-locations/{id}` | MANAGER | 이름/활성 상태 변경 |
 | GET | `/stock-verifications` | STAFF+ 범위 검사 | 마지막 확인 이력 검색 [권장] |
 
 ### 4.2 상품·옵션 구현 계약 (2026-11-20)
 
-아래 카탈로그 API는 구현됐다. 위치·재고·Redis 최근 조회 API는 후속이며, 옵션 상세 조회는 현재 Redis 기록을 생성하지 않는다. 모든 경로는 `/api/v1` 접두사를 사용하고 Access Bearer로 인증한다. 카탈로그는 전 매장 공통이므로 담당 매장 필터가 없다.
+아래 카탈로그 API는 구현됐다. 위치 API는 아래 4.2.1에 구현 계약을 명시한다. 재고·Redis 최근 조회 API는 후속이며, 옵션 상세 조회는 현재 Redis 기록을 생성하지 않는다. 모든 경로는 `/api/v1` 접두사를 사용하고 Access Bearer로 인증한다. 카탈로그는 전 매장 공통이므로 담당 매장 필터가 없다.
 
 | Method | Endpoint | 권한 | 응답 |
 |---|---|---|---|
@@ -368,6 +368,39 @@ Refresh Token은 HttpOnly/Secure 쿠키에만 제공한다. 2026-11-11 사용자
 - 별도 옵션 목록은 `page=0`, `size=20`(최대100), id ASC다. 옵션 상세에는 옵션 자체 active와 부모까지 반영한 effectiveActive를 모두 포함한다.
 - 시각은 UTC ISO 8601이며 DB는 UTC DATETIME(6)이다. 페이지 번호 음수·크기 범위 초과·offset 정수 범위 초과는 400이다.
 - 부분 일치 검색은 일반 MySQL 쿼리로 처리한다. 대규모 검색을 위한 전문 검색과 Redis 기록은 후속 범위다.
+
+### 4.2.1 보관 위치 관리 구현 계약 (2026-11-20)
+
+Access Bearer 전용이며 등록·수정은 ACTIVE MANAGER, 일반 조회는 ACTIVE 직원 전체가 가능하다. 다른 매장 위치도 조회할 수 있다. 재고 업무 수락 권한과 조회 권한은 별개다.
+
+| Method | Endpoint | 동작 |
+|---|---|---|
+| POST | `/storage-locations` | 위치 생성, 201 및 Location 헤더 |
+| PATCH | `/storage-locations/{id}` | 이름·active 묶음 수정, 200 |
+| GET | `/storage-locations` | 필터·페이지 조회 |
+| GET | `/storage-locations/{id}` | 단건 조회 |
+
+내부 위치 생성:
+
+```json
+{"name":"매장 내부창고","type":"INTERNAL","storeId":1}
+```
+
+공용 위치 생성:
+
+```json
+{"name":"공용 보관실","type":"SHARED_EXTERNAL","storeId":null}
+```
+
+- 이름은 strip 후 필수 1~120자. INTERNAL은 존재하는 활성 매장 ID 필수, SHARED_EXTERNAL은 매장 지정 금지다. 생성 시 active=true.
+- 공용 외부창고·143은 V11에서 각각 한 행으로 생성한다. 각 매장마다 별도로 생성하지 않는다. 같은 매장 내부/공용 범위 내 동일 이름은 비활성 행도 포함해 409 `DUPLICATE_STORAGE_LOCATION`이다. 다른 매장은 동일 이름 허용. 이름 비교는 DB 기본 collation을 따른다.
+- PATCH 본문은 `{name,active}` 두 값 필수다. type/storeId/parentId 등 허용하지 않은 필드는 400이다. 유형·소속 매장은 생성 후 변경할 수 없다. 계층 구조·삭제 API는 없다.
+- 비활성 매장 내부 위치의 등록과 active=true 수정은 409 `STORAGE_LOCATION_STORE_INACTIVE`다. active=false 수정은 이름 변경과 함께 허용한다.
+- 내부 위치 등록은 매장 행을 잠근 후 검증한다. 수정은 불변 소속 ID만 먼저 조회하고 Store → StorageLocation 순서로 잠근다. 공용 수정은 위치만 잠근다. DB UNIQUE 위반도 409로 변환하며 실패한 수정 전체를 롤백한다.
+- 목록: `type` 선택, `storeId` 선택, `includeInactive=false`, `page=0`, `size=20`(1~100), id ASC. 필터는 AND이며 storeId는 정확히 일치하는 내부 위치만 반환한다. 공용 위치를 자동으로 합치지 않는다. 없는 매장 ID나 SHARED_EXTERNAL+storeId 조합은 빈 페이지다. 0 이하 매장 ID·잘못된 enum/페이지는 400이다.
+- 기본 목록/상세는 위치 자체 active=true만 반환한다. 매장 active를 자동 적용하거나 위치 상태를 일괄 변경하지 않는다. 향후 재고 명령에서 매장 자격을 재검증한다.
+- `includeInactive=true`는 MANAGER만 허용한다. 기본 단건 조회에서 비활성 위치는 404 `STORAGE_LOCATION_NOT_FOUND`다.
+- 응답: `{id,name,type,storeId,active,createdAt,updatedAt}`. 목록은 `{content:[...],page,size,totalElements,totalPages}`. 시각은 UTC ISO 8601이며 DB DATETIME(6)로 저장한다.
 
 ### 4.3 위치별 마지막 수동 확인값 — GET `/product-variants/{id}/stock-records`
 

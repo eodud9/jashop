@@ -185,12 +185,13 @@ public record CurrentWorkStatus(
 
 ### StorageLocation
 
-- `INTERNAL`: 소유 매장 `storeId` 필수.
-- `SHARED_EXTERNAL`: 공용 물리 창고 `storeId=null`.
-- 확정 공용 상위 위치: **외부창고**, **143**.
-- `parentId`를 이용한 구역/선반의 계층화는 선택적으로 지원한다. 부모·자식의 유형/매장 일치, 순환 금지.
-- [권장] 실제 재고 확인 위치는 **말단(leaf) 위치**로 한정해 상위/하위 중복 집계를 방지한다.
-- 위치가 비활성화되어도 과거 확인 이력은 보존한다.
+- `INTERNAL`: 소유 매장 storeId 필수. 등록·활성화는 활성 매장만 허용한다.
+- `SHARED_EXTERNAL`: 공용 물리 창고이며 storeId=null. V11이 **외부창고**, **143**을 공용 행으로 각각 한 번 생성한다. 매장별로 복제하지 않는다.
+- 현재 구현은 계층 없는 평면 위치다. parentId·선반 계층·상위/말단 구분은 도입하지 않는다.
+- ACTIVE MANAGER만 등록·이름/활성 상태 수정. ACTIVE 직원은 소속 매장과 무관하게 조회한다. 기본 조회는 위치 자체 active=true, includeInactive=true는 MANAGER 전용이다.
+- 유형·소속 매장은 생성 후 변경하지 않는다. 삭제 API 없이 비활성화로 식별자를 보존한다. 내부 위치는 Store → StorageLocation, 공용 위치는 StorageLocation 순서로 비관적 잠금을 사용한다.
+- 매장 비활성화는 위치 자체 active를 일괄 변경하지 않는다. 비활성 매장의 위치도 이름 변경+비활성화는 가능하나 active=true 수정은 금지한다. 향후 재고 명령은 매장 자격도 별도로 검사한다.
+- 이름은 strip 후 1~120자. 같은 매장 내부 또는 공용 범위 내 이름 중복은 비활성 행까지 포함해 금지한다. 서로 다른 매장에서는 같은 이름을 쓸 수 있다. 이름 변경 후 기존 이름을 별도로 예약하지 않는다.
 
 ### StockRecord — 마지막 확인 스냅샷
 

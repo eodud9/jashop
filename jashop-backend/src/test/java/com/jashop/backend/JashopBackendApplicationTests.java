@@ -40,6 +40,9 @@ class JashopBackendApplicationTests extends com.jashop.backend.support.JwtTestSu
 	@MockitoBean
 	com.jashop.backend.catalog.infrastructure.ProductVariantRepository variants;
 
+	@MockitoBean
+	com.jashop.backend.inventory.infrastructure.StorageLocationRepository locations;
+
 	@Test
 	void contextLoads() {
 	}

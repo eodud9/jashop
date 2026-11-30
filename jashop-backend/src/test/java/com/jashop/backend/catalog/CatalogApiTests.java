@@ -322,7 +322,7 @@ class CatalogApiTests extends JwtTestSupport {
             sql.executeUpdate("INSERT INTO users(email,password_hash,name,role,status,created_at,updated_at) VALUES ('preserve@example.com','hash','보존','MANAGER','ACTIVE',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))");
         }
         var flyway = Flyway.configure().dataSource(url, "root", mysql.getPassword()).locations("classpath:db/migration").load();
-        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(1);
+        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(2);
         try (var c = DriverManager.getConnection(url, "root", mysql.getPassword()); var sql = c.createStatement()) {
             sql.executeUpdate("INSERT INTO products(id,name,created_at,updated_at) VALUES (1,'부채',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))");
             sql.executeUpdate("INSERT INTO product_variants(product_id,sku,created_at,updated_at) VALUES (1,'FAN',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))");

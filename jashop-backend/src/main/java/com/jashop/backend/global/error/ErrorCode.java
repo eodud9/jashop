@@ -51,6 +51,8 @@ public enum ErrorCode {
     DUPLICATE_SKU(HttpStatus.CONFLICT, "이미 사용 중인 SKU입니다."),
     PRODUCT_VARIANT_NOT_FOUND(HttpStatus.NOT_FOUND, "상품 옵션을 찾을 수 없습니다."),
     STORAGE_LOCATION_NOT_FOUND(HttpStatus.NOT_FOUND, "보관 위치를 찾을 수 없습니다."),
+    DUPLICATE_STORAGE_LOCATION(HttpStatus.CONFLICT, "같은 범위에 동일한 이름의 보관 위치가 있습니다."),
+    STORAGE_LOCATION_STORE_INACTIVE(HttpStatus.CONFLICT, "비활성 매장에는 보관 위치를 등록하거나 활성화할 수 없습니다."),
     STOCK_REQUEST_NOT_FOUND(HttpStatus.NOT_FOUND, "재고 확인 요청을 찾을 수 없습니다."),
     STOCK_REQUEST_ALREADY_CLAIMED(HttpStatus.CONFLICT, "이미 다른 직원이 수락한 요청입니다."),
     STOCK_REQUEST_INVALID_STATUS(HttpStatus.CONFLICT, "현재 재고 확인 요청 상태에서는 처리할 수 없습니다."),
