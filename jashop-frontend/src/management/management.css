@@ -1,0 +1,53 @@
+.management-grid, .management-stack, .management-list { display: grid; align-items: start; gap: var(--space-4); }
+.management-grid > section, .management-stack > *, .management-list > li { min-width: 0; }
+.management-list { list-style: none; padding: 0; margin: 0; gap: 10px; }
+.management-card { padding: var(--space-4); }
+.management-card h2, .management-stack h2 { margin-bottom: var(--space-2); color: var(--primary); }
+.management-heading, .management-row, .management-actions, .management-pagination {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+.management-heading { justify-content: space-between; }
+.management-heading h2 { margin: 0; }
+.management-row { padding: 12px var(--space-4); gap: 10px; }
+.management-row strong { color: var(--primary); }
+.management-row .home-row-icon { align-self: flex-start; }
+.management-form { gap: var(--space-4); margin-top: var(--space-4); }
+.management-form .ui-button[type=submit] { justify-self: start; }
+.management-result { display: grid; gap: var(--space-2); margin-top: var(--space-4); }
+.management-link {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 44px;
+  color: var(--primary);
+  font-weight: 650;
+  text-underline-offset: 3px;
+}
+.applicant-card > .management-row { padding: 0; }
+.applicant-details { flex: 1; min-width: 0; }
+.applicant-card > .management-actions { margin-top: var(--space-4); }
+.applicant-card .management-actions .ui-button { min-height: 44px; }
+.applicant-decision { border-top: 1px solid var(--border); padding-top: var(--space-4); }
+.applicant-decision textarea {
+  width: 100%;
+  min-height: 88px;
+  border: 1px solid var(--input-border);
+  border-radius: var(--radius-control);
+  padding: 10px 12px;
+  resize: vertical;
+  font: inherit;
+  color: var(--text);
+}
+.applicant-decision textarea:focus-visible { outline: 3px solid #406fa6; outline-offset: 2px; }
+.applicant-decision .decision-reject { background: var(--error-text); color: var(--surface); }
+.applicant-decision .decision-reject:not(:disabled):hover { background: #7e211a; }
+.management-pagination { justify-content: center; }
+.management-entry-links { display: grid; align-items: start; }
+.management-entry-links a + a { border-top: 1px solid var(--border); }
+@media (min-width: 1024px) {
+  .management-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--space-6); }
+  .management-card { padding: var(--space-6); }
+}

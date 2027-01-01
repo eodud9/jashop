@@ -3,9 +3,9 @@ const base = origin + '/api/v1'
 let accessToken: string | undefined
 let rotating: Promise<Session> | undefined
 
-export type User = { id: number; name: string; role: 'STAFF' | 'ASSISTANT_MANAGER' | 'MANAGER'; homeStoreId: number | null }
+export type User = { id: number; name: string; email: string; role: 'STAFF' | 'ASSISTANT_MANAGER' | 'MANAGER'; homeStoreId: number | null }
 type Session = { accessToken: string; user: User }
-export type Page<T> = { content: T[]; totalPages: number }
+export type Page<T> = { content: T[]; totalPages: number; totalElements: number }
 export type Store = { id: number; name: string }
 export type Member = {
   userId: number; name: string; teamStoreId: number; onsiteStoreId: number | null; state: string
@@ -13,14 +13,25 @@ export type Member = {
 }
 export type Board = { viewerTeamId: number | null; stores: (Store & { onsiteCount: number })[]; members: Member[] }
 
-class ApiError extends Error {
-  constructor(message: string) { super(message) }
+export class ApiError extends Error {
+  readonly fields: Record<string, string>
+  readonly code?: string
+
+  constructor(message: string, fields: Record<string, string> = {}, code?: string) {
+    super(message)
+    this.fields = fields
+    this.code = code
+  }
 }
 
 async function decode<T>(response: Response): Promise<T> {
   if (!response.ok) {
     const error = await response.json().catch(() => null)
-    throw new ApiError(error?.message ?? '요청을 처리하지 못했습니다.')
+    const fields: Record<string, string> = {}
+    for (const item of Array.isArray(error?.fieldErrors) ? error.fieldErrors : []) {
+      if (typeof item.field === 'string' && typeof item.message === 'string') fields[item.field] = item.message
+    }
+    throw new ApiError(error?.message ?? '요청을 처리하지 못했습니다.', fields, error?.code)
   }
   return response.status === 204 ? undefined as T : response.json()
 }
@@ -43,6 +54,15 @@ function remember(session: Session) {
 
 export async function login(email: string, password: string) {
   return remember(await cookieCommand<Session>('login', { email, password })).user
+}
+
+export async function signup(data: { name: string; email: string; password: string }) {
+  return decode<{ email: string; status: 'PENDING' }>(await fetch(base + '/auth/signup', {
+    method: 'POST',
+    credentials: 'omit',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data),
+  }))
 }
 
 export async function logout() {
@@ -74,10 +94,18 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
   return decode<T>(response)
 }
 
-export function post<T>(path: string, body?: unknown, headers?: HeadersInit) {
+function jsonRequest<T>(method: 'POST' | 'PATCH', path: string, body?: unknown, headers?: HeadersInit) {
   const requestHeaders = new Headers(headers)
   if (body !== undefined) requestHeaders.set('Content-Type', 'application/json')
-  return api<T>(path, { method: 'POST', headers: requestHeaders, body: body === undefined ? undefined : JSON.stringify(body) })
+  return api<T>(path, { method, headers: requestHeaders, body: body === undefined ? undefined : JSON.stringify(body) })
+}
+
+export function post<T>(path: string, body?: unknown, headers?: HeadersInit) {
+  return jsonRequest<T>('POST', path, body, headers)
+}
+
+export function patch<T>(path: string, body: unknown) {
+  return jsonRequest<T>('PATCH', path, body)
 }
 
 export function clockTime(value: string) {

@@ -31,6 +31,7 @@ public enum ErrorCode {
     STORE_NOT_FOUND(HttpStatus.NOT_FOUND, "매장을 찾을 수 없습니다."),
     DUPLICATE_STORE_CODE(HttpStatus.CONFLICT, "이미 사용 중인 매장 코드입니다."),
     WORK_SCHEDULE_NOT_FOUND(HttpStatus.NOT_FOUND, "근무 일정을 찾을 수 없습니다."),
+    WORK_SCHEDULE_HOME_STORE_REQUIRED(HttpStatus.CONFLICT, "기본 소속 매장이 없는 직원은 근무 매장을 지정해 주세요."),
     WORK_SCHEDULE_CONFLICT(HttpStatus.CONFLICT, "근무 일정이 충돌합니다."),
     WORK_SCHEDULE_CHECKED_IN(HttpStatus.CONFLICT, "체크인한 근무 일정은 수정하거나 취소할 수 없습니다."),
     ALREADY_CHECKED_IN(HttpStatus.CONFLICT, "이미 체크인했습니다."),

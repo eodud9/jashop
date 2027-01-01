@@ -1,0 +1,11 @@
+.roster-planner { gap: 12px; }
+.roster-groups { display: grid; gap: var(--space-4); }
+.roster-group { border: 1px solid var(--border); border-radius: var(--radius-control); }
+.roster-group h3 { display: flex; justify-content: space-between; align-items: baseline; gap: var(--space-2); padding: 9px 12px; margin: 0; background: var(--background); border-radius: 11px 11px 0 0; }
+.roster-group ul { list-style: none; margin: 0; padding: 0; }
+.roster-group li + li { margin: 0; border-top: 1px solid var(--border); }
+.roster-row { grid-template-columns: 20px minmax(0, 1fr) auto; align-items: center; gap: var(--space-2); padding: var(--space-2) 12px; min-height: 52px; }
+.roster-row input { width: 18px; height: 18px; min-height: 0; accent-color: var(--primary); }
+.roster-row small { display: block; font-weight: 400; }
+.roster-destination { padding: 0 12px 9px 40px; margin: 0; color: var(--muted); font-size: .85rem; }
+.roster-form { border-top: 1px solid var(--border); padding-top: 12px; }

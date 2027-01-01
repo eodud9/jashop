@@ -2,12 +2,14 @@ package com.jashop.backend.workforce.api;
 
 import java.net.URI;
 import java.time.LocalDate;
+import java.util.List;
 import com.jashop.backend.global.security.UserPrincipal;
 import com.jashop.backend.workforce.api.dto.*;
 import com.jashop.backend.workforce.application.WorkScheduleService;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.Positive;
 import org.springframework.format.annotation.DateTimeFormat;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
@@ -38,6 +40,19 @@ public class WorkScheduleController {
     @GetMapping("/{id}")
     public WorkScheduleResponse get(Authentication auth, @PathVariable @Positive Long id) {
         return schedules.get(UserPrincipal.requireUserId(auth), id);
+    }
+
+    @GetMapping("/roster")
+    public List<ScheduleRosterEntry> roster(Authentication auth,
+            @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate date) {
+        return schedules.roster(UserPrincipal.requireUserId(auth), date);
+    }
+
+    @PostMapping(value = "/batch", consumes = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<List<WorkScheduleResponse>> createBatch(Authentication auth,
+            @Valid @RequestBody CreateWorkScheduleBatchRequest request) {
+        return ResponseEntity.status(HttpStatus.CREATED)
+                .body(schedules.createBatch(UserPrincipal.requireUserId(auth), request));
     }
 
     @PostMapping(consumes = MediaType.APPLICATION_JSON_VALUE)

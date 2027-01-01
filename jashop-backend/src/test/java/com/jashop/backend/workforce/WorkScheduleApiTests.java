@@ -84,6 +84,74 @@ class WorkScheduleApiTests extends JwtTestSupport {
     }
 
     @Test
+    void rosterUsesHomeStoreAndSeoulDateAcrossAssignedStores() throws Exception {
+        users.saveAndFlush(User.createPending("pending@example.com", "test-only-hash", "대기 직원", NOW));
+        call(post(BASE).contentType(APPLICATION_JSON)
+                .content(body(staff, otherStore, "2026-11-15T09:00:00+09:00", null)), manager)
+                .andExpect(status().isCreated());
+        var cancelled = create(otherStaff, "2026-11-15T09:00:00+09:00", null);
+        service.cancel(manager, cancelled.id());
+        create(assistant, "2026-11-14T23:59:00+09:00", null);
+
+        var roster = get(BASE + "/roster").param("date", "2026-11-15");
+        call(roster, manager).andExpect(status().isOk())
+                .andExpect(jsonPath("$[?(@.userId == " + staff + ")].homeStoreId",
+                        org.hamcrest.Matchers.contains(store.intValue())))
+                .andExpect(jsonPath("$[?(@.userId == " + staff + ")].scheduledStoreId",
+                        org.hamcrest.Matchers.contains(otherStore.intValue())))
+                .andExpect(jsonPath("$[?(@.userId == " + otherStaff + ")].scheduleId",
+                        org.hamcrest.Matchers.contains(org.hamcrest.Matchers.nullValue())))
+                .andExpect(jsonPath("$[?(@.userId == " + assistant + ")].scheduleId",
+                        org.hamcrest.Matchers.contains(org.hamcrest.Matchers.nullValue())))
+                .andExpect(jsonPath("$[?(@.name == '대기 직원')]").isEmpty());
+        call(get(BASE + "/roster").param("date", "2026-11-15"), staff).andExpect(status().isForbidden());
+        call(get(BASE + "/roster").param("date", "2026-11-15"), assistant).andExpect(status().isForbidden());
+    }
+
+    @Test
+    void batchCanUseEachHomeStoreOrAnExplicitStore() throws Exception {
+        call(post(BASE + "/batch").contentType(APPLICATION_JSON).content(JSON.writeValueAsString(Map.of(
+                "userIds", List.of(staff, otherStaff), "assignment", "HOME_STORE", "startAt", "2026-11-15T09:00:00+09:00"))),
+                manager).andExpect(status().isCreated())
+                .andExpect(jsonPath("$[0].storeId").value(store))
+                .andExpect(jsonPath("$[1].storeId").value(otherStore));
+        call(post(BASE + "/batch").contentType(APPLICATION_JSON).content(JSON.writeValueAsString(Map.of(
+                "userIds", List.of(assistant), "assignment", "SELECTED_STORE", "storeId", otherStore,
+                "startAt", "2026-11-15T10:00:00+09:00", "endAt", "2026-11-15T17:00:00+09:00"))),
+                manager).andExpect(status().isCreated())
+                .andExpect(jsonPath("$[0].storeId").value(otherStore));
+    }
+
+    @Test
+    void scheduleConflictRollsBackEarlierBatchItems() throws Exception {
+        create(staff, "2026-11-15T09:00:00+09:00", null);
+        String request = JSON.writeValueAsString(Map.of("userIds", List.of(otherStaff, staff),
+                "assignment", "HOME_STORE", "startAt", "2026-11-15T10:00:00+09:00"));
+        call(post(BASE + "/batch").contentType(APPLICATION_JSON).content(request), assistant).andExpect(status().isForbidden());
+        call(post(BASE + "/batch").contentType(APPLICATION_JSON).content(request), manager)
+                .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("WORK_SCHEDULE_CONFLICT"));
+        assertThat(schedules.count()).isEqualTo(1);
+    }
+
+    @Test
+    void batchRejectsHomeStoreMissingOrInactiveAndDuplicateIds() throws Exception {
+        String startAt = "2026-11-15T09:00:00+09:00";
+        call(post(BASE + "/batch").contentType(APPLICATION_JSON).content(JSON.writeValueAsString(Map.of(
+                "userIds", List.of(manager), "assignment", "HOME_STORE", "startAt", startAt))), manager)
+                .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("WORK_SCHEDULE_HOME_STORE_REQUIRED"));
+        var inactive = stores.findById(otherStore).orElseThrow();
+        inactive.deactivate(NOW);
+        stores.saveAndFlush(inactive);
+        call(post(BASE + "/batch").contentType(APPLICATION_JSON).content(JSON.writeValueAsString(Map.of(
+                "userIds", List.of(staff, otherStaff), "assignment", "HOME_STORE", "startAt", startAt))), manager)
+                .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("STORE_INACTIVE"));
+        call(post(BASE + "/batch").contentType(APPLICATION_JSON).content(JSON.writeValueAsString(Map.of(
+                "userIds", List.of(staff, staff), "assignment", "HOME_STORE", "startAt", startAt))), manager)
+                .andExpect(status().isBadRequest());
+        assertThat(schedules.count()).isZero();
+    }
+
+    @Test
     void realBearerCreatesNullableEndAndStoresSeoulDateUtcAndAudit() throws Exception {
         var result = call(post(BASE).contentType(APPLICATION_JSON).content(body(staff, store, "2026-11-15T10:00:00+09:00", null)), manager)
                 .andExpect(status().isCreated()).andExpect(header().exists("Location"))

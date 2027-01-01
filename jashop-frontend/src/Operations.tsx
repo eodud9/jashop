@@ -1,32 +1,41 @@
 import { useState } from 'react'
 import { api, clockTime, post } from './api'
 import type { Member, Page, Store, User } from './api'
-import type { Run } from './App'
+import { DataState } from './ui/components'
+import type { Run } from './dashboard/data'
+import { useResource } from './ui/useResource'
 
 type Product = { id: number; name: string; category: string | null }
 type Variant = { id: number; sku: string; size: string | null; color: string | null; productName: string }
 type StockLocation = { storageLocationId: number; name: string; type: string; lastVerifiedQuantity: number | null; lastVerifiedAt: string | null }
 
-export function Inventory({ run, enabled }: { run: Run; enabled: boolean }) {
-  const [products, setProducts] = useState<Product[]>([])
+export function Inventory({ run, enabled, initialKeyword }: { run: Run; enabled: boolean; initialKeyword: string }) {
+  const [keyword, setKeyword] = useState(initialKeyword || undefined)
+  const results = useResource('products:' + (keyword ?? ''), async signal => {
+    if (keyword === undefined) return []
+    return (await api<Page<Product>>('/products?size=100&keyword=' + encodeURIComponent(keyword), { signal })).content
+  })
+  const products = results.value.status === 'ready' ? results.value.data : []
   const [variants, setVariants] = useState<Variant[]>([])
   const [optionsFor, setOptionsFor] = useState<Product>()
   const [variant, setVariant] = useState<Variant>()
   const [locations, setLocations] = useState<StockLocation[]>([])
-  const [searched, setSearched] = useState(false)
   const [confirmation, setConfirmation] = useState('')
   const loadStock = async (id: number) => setLocations((await api<{ locations: StockLocation[] }>(`/product-variants/${id}/stock-records`)).locations)
 
-  return <><h1>상품·재고</h1>
+  return <><h2>상품 검색</h2>
     <form className="toolbar" onSubmit={event => {
       event.preventDefault()
-      const keyword = new FormData(event.currentTarget).get('keyword')
-      run(async () => {
-        const page = await api<Page<Product>>('/products?size=100&keyword=' + encodeURIComponent(String(keyword).trim()))
-        setProducts(page.content); setSearched(true); setOptionsFor(undefined); setVariant(undefined); setConfirmation('')
-      })
-    }}><label>상품명·SKU·옵션 검색<input name="keyword" type="search" placeholder="예: 유니폼" maxLength={100} /></label><button className="primary">검색</button></form>
-    {searched && !products.length && <p>검색 결과가 없습니다.</p>}
+      const next = String(new FormData(event.currentTarget).get('keyword') ?? '').trim()
+      if (next === keyword) results.reload()
+      setKeyword(next)
+      setOptionsFor(undefined)
+      setVariant(undefined)
+      setConfirmation('')
+    }}><label>상품명·SKU·옵션 검색<input name="keyword" type="search" placeholder="예: 유니폼"
+      maxLength={100} defaultValue={initialKeyword} /></label><button className="primary">검색</button></form>
+    {keyword !== undefined && <DataState result={results.value} retry={results.reload} label="상품 검색" />}
+    {keyword !== undefined && results.value.status === 'ready' && !products.length && <p>검색 결과가 없습니다.</p>}
     {products.length > 0 && <div className="choices">{products.map(product => <button key={product.id}
       aria-pressed={optionsFor?.id === product.id} onClick={() => run(async () => {
         const list = await api<Page<Variant>>(`/products/${product.id}/variants?size=100`)
@@ -108,7 +117,7 @@ export function Requests({ user, store, stores, run, reloadBoard }: {
     await Promise.all([load(), reloadBoard()])
   })
   const supervisor = user.role === 'MANAGER' || (user.role === 'ASSISTANT_MANAGER' && user.homeStoreId === selected)
-  return <><div className="section-title"><h1>가져오기 요청</h1>
+  return <><div className="section-title"><h2>가져오기 요청</h2>
     <button disabled={!selected} onClick={() => run(() => load())}>요청 조회</button></div>
     {user.role === 'MANAGER' && <label>매장<select value={selected ?? ''} onChange={event => {
       const id = Number(event.target.value)
@@ -163,7 +172,7 @@ export function Support({ user, stores, members, run, reloadBoard }: {
     setRequests(await api<SupportRequest[]>(base + (user.role === 'MANAGER' ? '' : `?storeId=${user.homeStoreId}`)))
     setLoaded(true)
   }
-  return <><div className="section-title"><h1>매장 지원</h1><button onClick={() => run(load)}>요청 조회</button></div>
+  return <><div className="section-title"><h2>매장 지원</h2><button onClick={() => run(load)}>요청 조회</button></div>
     <section className="panel"><h2>인력 요청</h2><form className="toolbar" onSubmit={event => {
       event.preventDefault()
       const data = new FormData(event.currentTarget)

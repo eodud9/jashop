@@ -920,6 +920,12 @@ Refresh와 로그아웃이 경쟁해도 루트 PK 잠금 때문에 로그아웃 
 체크인 API는 이번 범위 밖이다. attendances 테이블만 가드/후속 구현 기반으로 생성했으며, 후속 체크인은 User → WorkSchedule 잠금 및 SCHEDULED 검증에 참여해야 한다.
 
 
+### 매니저 일정 등록용 직원 목록과 일괄 배정
+
+- `GET /api/v1/work-schedules/roster?date=2027-01-01`은 서울 근무일 기준 활성 계정의 이름·역할·기본 소속 매장과 활성 일정 ID·실제 배정 매장을 반환한다. 일정이 없거나 당일 일정이 취소된 직원은 일정 ID가 비어 있다. 다른 매장에 이미 등록된 일정도 반환한다.
+- `POST /api/v1/work-schedules/batch`은 userIds(중복 없는 1~100개), assignment, 선택적 storeId, startAt, 선택적 endAt을 받는다. HOME_STORE는 직원별 활성 기본 매장을 사용한다. SELECTED_STORE는 지정한 활성 매장 한 곳을 사용한다. 타 매장으로 등록해도 기본 소속은 유지된다.
+- 두 경로는 ACTIVE MANAGER 전용이다. 이미 등록된 직원이 포함되거나 매장이 유효하지 않으면 일괄 등록 전체가 롤백된다. 단건 생성과 수정·취소의 기존 계약은 유지한다.
+
 ## 출퇴근 구현 계약 (2026-11-14, Phase 5-1)
 
 | Method | /api/v1 하위 경로 | 요청 / 응답 |

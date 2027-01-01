@@ -1,7 +1,10 @@
 package com.jashop.backend.workforce.application;
 
 import java.time.*;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Objects;
+import java.util.TreeSet;
 
 import com.jashop.backend.global.error.BusinessException;
 import com.jashop.backend.global.error.ErrorCode;
@@ -12,6 +15,7 @@ import com.jashop.backend.user.domain.UserRole;
 import com.jashop.backend.user.infrastructure.UserRepository;
 import com.jashop.backend.workforce.api.dto.*;
 import com.jashop.backend.workforce.domain.WorkSchedule;
+import com.jashop.backend.workforce.infrastructure.ScheduleRosterRepository;
 import com.jashop.backend.workforce.infrastructure.WorkScheduleRepository;
 import jakarta.validation.Validator;
 import org.hibernate.exception.ConstraintViolationException;
@@ -27,6 +31,7 @@ import org.springframework.transaction.annotation.Transactional;
 public class WorkScheduleService {
     private final WorkScheduleRepository schedules;
     private final UserRepository users;
+    private final ScheduleRosterRepository roster;
     private final StoreRepository stores;
     private final UserAuthorizationService authorization;
     private final Validator validator;
@@ -34,7 +39,8 @@ public class WorkScheduleService {
     private final Clock clock;
 
     public WorkScheduleService(WorkScheduleRepository schedules, UserRepository users, StoreRepository stores,
-            UserAuthorizationService authorization, Validator validator, JdbcTemplate jdbc, Clock clock) {
+            UserAuthorizationService authorization, Validator validator, JdbcTemplate jdbc, Clock clock,
+            ScheduleRosterRepository roster) {
         this.schedules = schedules;
         this.users = users;
         this.stores = stores;
@@ -42,6 +48,7 @@ public class WorkScheduleService {
         this.validator = validator;
         this.jdbc = jdbc;
         this.clock = clock;
+        this.roster = roster;
     }
 
     public WorkSchedulePageResponse mine(Long actor, LocalDate fromDate, LocalDate toDate, int page, int size) {
@@ -64,6 +71,41 @@ public class WorkScheduleService {
         var schedule = schedules.findById(validId(id)).orElseThrow(() -> new BusinessException(ErrorCode.WORK_SCHEDULE_NOT_FOUND));
         if (!Objects.equals(user.getId(), schedule.getUserId())) requireStoreReader(actor, schedule.getStoreId());
         return WorkScheduleResponse.from(schedule);
+    }
+
+    public List<ScheduleRosterEntry> roster(Long actor, LocalDate date) {
+        authorization.requireManager(actor);
+        range(date, date);
+        return roster.findActiveRoster(date);
+    }
+
+    @Transactional
+    public List<WorkScheduleResponse> createBatch(Long actor, CreateWorkScheduleBatchRequest request) {
+        authorization.requireManager(actor);
+        validate(request);
+        boolean useHomeStore = request.assignment() == CreateWorkScheduleBatchRequest.Assignment.HOME_STORE;
+        if (useHomeStore != (request.storeId() == null)) {
+            throw new BusinessException(ErrorCode.VALIDATION_FAILED);
+        }
+        var employeeIds = new TreeSet<>(request.userIds());
+        if (employeeIds.size() != request.userIds().size()) throw new BusinessException(ErrorCode.VALIDATION_FAILED);
+
+        var destinationByEmployee = new LinkedHashMap<Long, Long>();
+        var lockedUsers = new TreeSet<>(employeeIds);
+        lockedUsers.add(actor);
+        // Lock users and stores in ID order before inserting schedule rows.
+        for (Long id : lockedUsers) {
+            User employee = lockEmployee(id);
+            if (!employeeIds.contains(id)) continue;
+            Long destination = useHomeStore ? employee.getHomeStoreId() : request.storeId();
+            if (destination == null) throw new BusinessException(ErrorCode.WORK_SCHEDULE_HOME_STORE_REQUIRED);
+            destinationByEmployee.put(id, destination);
+        }
+        for (Long destination : new TreeSet<>(destinationByEmployee.values())) lockActiveStore(destination);
+
+        Instant now = Instant.now(clock);
+        return request.userIds().stream().map(id -> save(WorkSchedule.create(id, destinationByEmployee.get(id),
+                request.startAt().toInstant(), instant(request.endAt()), actor, now))).toList();
     }
 
     @Transactional
@@ -107,9 +149,9 @@ public class WorkScheduleService {
         return schedule;
     }
 
-    private void lockEmployee(Long id) {
+    private User lockEmployee(Long id) {
         users.findByIdForUpdate(validId(id)).orElseThrow(() -> new BusinessException(ErrorCode.USER_NOT_FOUND));
-        authorization.requireActive(id);
+        return authorization.requireActive(id);
     }
 
     private void lockActiveStore(Long id) {
