@@ -4,6 +4,8 @@ import java.time.Clock;
 import java.time.Instant;
 import java.util.Objects;
 import com.jashop.backend.global.error.BusinessException;
+import com.jashop.backend.inventory.infrastructure.StockFetchRequestRepository;
+import com.jashop.backend.staffing.infrastructure.FieldOperationsRepository;
 import com.jashop.backend.global.error.ErrorCode;
 import com.jashop.backend.store.infrastructure.StoreRepository;
 import com.jashop.backend.user.application.UserAuthorizationService;
@@ -26,10 +28,12 @@ public class AttendanceService {
     private final UserAuthorizationService authorization;
     private final Clock clock;
     private final JsonMapper json;
+    private final StockFetchRequestRepository fetchRequests;
+    private final FieldOperationsRepository operations;
 
     public AttendanceService(AttendanceRepository attendances, WorkScheduleRepository schedules, UserRepository users,
             StoreRepository stores, CheckoutRequestRepository requests, UserAuthorizationService authorization,
-            Clock clock, JsonMapper json) {
+            Clock clock, JsonMapper json, StockFetchRequestRepository fetchRequests, FieldOperationsRepository operations) {
         this.attendances = attendances;
         this.schedules = schedules;
         this.users = users;
@@ -38,6 +42,8 @@ public class AttendanceService {
         this.authorization = authorization;
         this.clock = clock;
         this.json = json;
+        this.fetchRequests = fetchRequests;
+        this.operations = operations;
     }
 
     @Transactional
@@ -80,7 +86,12 @@ public class AttendanceService {
             if (active.size() != 1 || !active.getFirst().getId().equals(attendanceId)) {
                 throw new BusinessException(ErrorCode.ATTENDANCE_INVALID_STATE);
             }
-            // 지원 배정 기능은 아직 없다. 해당 기능 도입 시 같은 User 잠금 안에서 검증한다.
+            if (!fetchRequests.findUnfinishedForUpdate(actor).isEmpty()) {
+                throw new BusinessException(ErrorCode.STOCK_FETCH_UNFINISHED);
+            }
+            if (!operations.active(actor, true).isEmpty()) {
+                throw new BusinessException(ErrorCode.FIELD_ACTIVITY_CONFLICT);
+            }
             attendance.checkOut(Instant.now(clock));
             attendances.flush();
         }

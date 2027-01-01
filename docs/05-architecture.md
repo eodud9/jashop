@@ -1,5 +1,11 @@
 # 05. 기술 아키텍처 및 개발 환경
 
+## 직원 현황의 조회와 명령
+
+React의 첫 업무 화면은 직원 현황이다. 최초 접속과 명령 후 REST로 읽고, 화면을 연 동안 20초 간격으로 다시 조회한다. 서버는 응답을 캐시하지 않는다. 로그인 Access는 메모리에 둔다. 만료 시 탭의 갱신 요청을 조정한다.
+
+StaffBoardService는 활성 근무와 일반 업무·지원·재고를 하나의 읽기 트랜잭션에서 합성한다. 현장 집계와 팀 카드 표시를 구분한다. 명령은 직원 행 잠금 안에서 자격과 상태를 다시 검사한다. V14 현장 업무 저장은 JDBC를 사용한다. 기존 재고·근무는 JPA를 사용한다. DB에 UTC를 저장한다. Redis·SSE·Web Push는 목표 구조에 남긴다.
+
 **설계 기준일:** 2026-11-05 · **구현 대조일:** 2026-11-11.
 **[현재]**는 저장소 코드로 확인한 구성, **[권장]**은 미적용 제안이다.
 공통 기반과 Store·User 영속성, 회원가입 API, 초기 MANAGER 생성·인가 서비스 및 Store 조회/관리 및 관리자 가입 심사 API 및 로그인·Access/Refresh·로그아웃·근무 일정·체크인/아웃/현재 조회 API까지 구현했으며, 아래 목표 아키텍처 전체가 구현된 것은 아니다.
@@ -104,7 +110,7 @@ jashop-backend/src/main/java/com/jashop/backend/
 ├── workforce/              # WorkSchedule, Attendance, CheckOutNotice
 ├── staffing/               # SupportRequest, StaffAssignment, CurrentWorkStatus
 ├── catalog/                # Product, ProductVariant
-├── inventory/              # StorageLocation, StockRecord, StockCheckRequest,
+├── inventory/              # StorageLocation, StockRecord, StockFetchRequest,
 │                            # StockVerification
 └── notification/           # Notification, Subscription, Delivery, SSE
 ```
@@ -299,25 +305,21 @@ cd jashop-backend
 - Redis를 상품·재고 업무의 소스 오브 트루스로 사용하지 않는다.
 - 조회 기록 TTL 갱신은 실제 **상세 조회**를 기준으로 한다.
 
-## 8. DB 정합성과 동시성 [후속 업무 구현 기준]
+## 8. DB 정합성과 동시성 [가져오기 구현 · 지원 후속]
 
-### 8.1 수락 조건부 UPDATE
+### 8.1 공용 창고 가져오기 수락 행 잠금
 
-```sql
-UPDATE stock_check_requests
-SET status='ACCEPTED', assigned_to=:userId, accepted_at=CURRENT_TIMESTAMP(6)
-WHERE id=:requestId AND status='REQUESTED' AND assigned_to IS NULL;
-```
-
-InnoDB의 단일 행 UPDATE는 같은 행에 대한 경쟁을 조정한다. `SELECT` 후 `save()`는 틈이 생길 수 있다. 영향받은 행 수를 확인해 1건 성공, 0건을 후속 상태/권한 검사로 분류한다.
+현재 구현은 User/근무 잠금 읽기 후 StockFetchRequest를 SELECT FOR UPDATE로 읽고 상태를 검사·변경한다. 두 수락자는 동일 요청 행에서 직렬화되므로 한 명만 REQUESTED→ACCEPTED 전이에 성공한다. 이전 조건부 UPDATE 제안 대신 기존 도메인 상태 전이와 동일 본인 재전송을 일관되게 처리하기 위해 행 잠금을 선택했다. 잠금 없는 SELECT/save는 사용하지 않는다.
 
 ### 8.2 지원 배정 잠금
 
 SupportRequest 행을 잠궈 잔여 정원을 확인하고, User 행을 **ID 오름차순**으로 잠궈 활성 StaffAssignment가 없는지 확인한다. 직원의 현재 근무 자격과 상태가 같은 트랜잭션에서 유효하도록 출퇴근/이동 API의 잠금 규칙을 정렬한다. 잠금 대기, 데드락, 트랜잭션 재시도는 테스트/로그로 점검한다.
 
-### 8.3 재고 확인 완료 트랜잭션
+### 8.3 가져오기 완료 및 수량 이력
 
-`StockVerification INSERT + StockRecord UPSERT/UPDATE + StockCheckRequest COMPLETED + Notification/Delivery INSERT`는 같은 MySQL 트랜잭션. DB 커밋 전에 외부 Push 호출을 하지 않는다. 버전 충돌/DB UNIQUE/ROLLBACK은 **진짜 MySQL**에서 통합 테스트.
+출발은 `StockFetchRequest 실제/잔여 수량·IN_TRANSIT + StockVerification INSERT + StockRecord 갱신`을 같은 MySQL 트랜잭션으로 처리한다. 완료는 수락자 본인만 요청을 COMPLETED로 바꾸고 최초 완료 시각을 보존한다. 실제 수량 0은 UNAVAILABLE 종료다. 직접 확인도 요청 없이 이력과 마지막값을 원자적으로 저장한다.
+
+수량 쓰기는 Product→Variant→Location→Record 잠금에 참여하여 같은 키의 최초 INSERT를 직렬화한다. 수락/완료/체크아웃은 User 잠금을 공유하고 미완료 배정은 최신 잠금 읽기로 확인한다. 미완료 수락자의 직원 체크아웃과 운영 종료를 차단한다. 알림 저장·외부 Push는 아직 연동하지 않는다.
 
 ## 9. 알림 아키텍처 [목표 · 미구현]
 
@@ -447,3 +449,9 @@ AttendanceManagementController → AttendanceManagementService → Attendance.ap
 ## workforce 퇴근 안내 (2026-11-19)
 
 CheckoutNoticeController/DTO → CheckoutNoticeService → CheckoutNotice/Repository로 구성한다. 생성 시 전체 대상 소유자 scalar를 먼저 조회하고 참여 User/일정의 ID순 잠금과 출퇴근 잠금을 획득한다. 모든 대상·시간 검증 후 새 행을 저장하며 종료/체크아웃과 대상 User 잠금을 공유한다. 확인은 본인 User/일정/Notice 잠금으로 최초 시각을 보존한다. 목록은 Notice 페이지와 일괄 일정 조회를 사용한다. Notification/SSE/푸시 전송은 호출하지 않으며 별도 알림 단계에서 연결한다.
+
+## 현재 근무 상태 및 마지막 확인값 조회 (2026-12-10)
+
+staffing.application.CurrentWorkStatusService는 UserAuthorizationService와 workforce의 AttendanceRepository에 의존한다. 출퇴근·일정의 미종료 근무 매장을 한 쿼리로 읽어 WORKING/OFF_DUTY를 계산한다. HTTP API가 아닌 내부 공통 조회 서비스이며, 지원 이동 합성은 후속이다. currentForUpdate는 기존 쓰기 트랜잭션에서 User/근무의 최신 잠금 읽기를 수행하며 가져오기 명령에 사용한다.
+
+inventory의 StockRecordController/DTO → StockRecordService → CatalogService 및 StockRecordRepository로 연결한다. CatalogService의 ACTIVE/상품·옵션 활성 검사를 재사용하며, 활성 위치에 StockRecord를 LEFT JOIN해 미생성 레코드의 확인값을 null로 합성한다. 위치별 추가 조회 없이 한 번의 DTO projection으로 목록을 구성한다. V12는 stock_records와 제약을 추가하고 JPA validate로 매핑을 확인한다. 이 절의 조회 구현 이후 V13에서 가져오기 요청과 수량 확인 쓰기를 추가했다. Redis·알림은 후속이다.

@@ -12,6 +12,15 @@ import org.springframework.data.jpa.repository.*;
 import org.springframework.data.repository.query.Param;
 
 public interface AttendanceRepository extends JpaRepository<Attendance, Long> {
+    @Query(value = """
+            SELECT s.store_id FROM work_schedules s JOIN attendances a ON a.work_schedule_id=s.id
+            WHERE s.user_id=:userId AND a.closed_at IS NULL FOR UPDATE
+            """, nativeQuery = true)
+    List<Long> findActiveStoreIdsForUpdate(@Param("userId") Long userId);
+
+    @Query("select s.storeId from Attendance a, WorkSchedule s where a.workScheduleId = s.id and s.userId = :userId and a.closedAt is null")
+    List<Long> findActiveStoreIds(@Param("userId") Long userId);
+
     @Query("select a.workScheduleId from Attendance a where a.id = :id")
     Optional<Long> findScheduleId(@Param("id") Long id);
 

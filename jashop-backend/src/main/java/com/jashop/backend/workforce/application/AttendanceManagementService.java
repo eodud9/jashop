@@ -5,6 +5,8 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.util.stream.Collectors;
 import com.jashop.backend.global.error.BusinessException;
+import com.jashop.backend.inventory.infrastructure.StockFetchRequestRepository;
+import com.jashop.backend.staffing.infrastructure.FieldOperationsRepository;
 import com.jashop.backend.global.error.ErrorCode;
 import com.jashop.backend.store.infrastructure.StoreRepository;
 import com.jashop.backend.user.application.UserAuthorizationService;
@@ -27,15 +29,20 @@ public class AttendanceManagementService {
     private final StoreRepository stores;
     private final UserAuthorizationService authorization;
     private final Clock clock;
+    private final StockFetchRequestRepository fetchRequests;
+    private final FieldOperationsRepository operations;
 
     public AttendanceManagementService(AttendanceRepository attendances, WorkScheduleRepository schedules,
-            UserRepository users, StoreRepository stores, UserAuthorizationService authorization, Clock clock) {
+            UserRepository users, StoreRepository stores, UserAuthorizationService authorization, Clock clock,
+            StockFetchRequestRepository fetchRequests, FieldOperationsRepository operations) {
         this.attendances = attendances;
         this.schedules = schedules;
         this.users = users;
         this.stores = stores;
         this.authorization = authorization;
         this.clock = clock;
+        this.fetchRequests = fetchRequests;
+        this.operations = operations;
     }
 
     public AttendancePageResponse mine(Long actor, LocalDate from, LocalDate to, AttendanceApprovalStatus status, int page, int size) {
@@ -80,6 +87,12 @@ public class AttendanceManagementService {
         var schedule = schedules.findByIdForUpdate(scheduleId).orElseThrow(() -> new BusinessException(ErrorCode.WORK_SCHEDULE_NOT_FOUND));
         authorization.requireStoreAssistantManager(actor, schedule.getStoreId());
         var attendance = attendances.findByIdForUpdate(attendanceId).orElseThrow(() -> new BusinessException(ErrorCode.ATTENDANCE_NOT_FOUND));
+        if (!attendance.isClosed() && !fetchRequests.findUnfinishedForUpdate(owner).isEmpty()) {
+            throw new BusinessException(ErrorCode.STOCK_FETCH_UNFINISHED);
+        }
+        if (!attendance.isClosed() && !operations.active(owner, true).isEmpty()) {
+            throw new BusinessException(ErrorCode.FIELD_ACTIVITY_CONFLICT);
+        }
         attendance.approve(request.recordedCheckOutAt().toInstant(), actor, Instant.now(clock), schedule.getWorkDate());
         return AttendanceResponse.from(attendances.saveAndFlush(attendance));
     }

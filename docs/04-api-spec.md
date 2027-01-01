@@ -1,5 +1,22 @@
 # 04. REST API 상세 명세
 
+## 직원 현황·현장 업무 API
+
+기본 경로는 /api/v1이며 Bearer 인증을 사용한다.
+
+| 메서드와 경로 | 계약 |
+|---|---|
+| GET /operations/board | viewerTeamId, 매장별 현장 인원, 직원 카드. 권한에 맞지 않는 행과 타 매장 지원의 업무 상세를 제외한다. |
+| POST /operations/tasks | workerId는 선택이고 title과 destination은 필수다. 본인 업무는 즉시 시작한다. 타인 업무는 관리 권한을 확인해 배정한다. |
+| POST /operations/activities/{id}/transition | action은 START, ARRIVE, FINISH, RETURN, CANCEL이다. 도착과 복귀는 본인, 지원 종료는 받는 매장 관리자, 출발 전 배정 취소는 배정 매장 관리자만 처리한다. |
+| GET·POST /operations/support-requests | 부매니저 GET은 담당 매장 storeId를 전달한다. POST는 requestingStoreId, sourceStoreId, headcount를 전달한다. |
+| POST /operations/support-requests/{id}/decision | approve와 workerIds를 전달한다. 인력을 보내는 매장이 결정한다. 승인 시 정원과 같은 인원, 거절 시 빈 배열을 보낸다. |
+| POST /stock-fetch-requests/{id}/depart | 수락자의 창고 출발을 기록한다. |
+| POST /stock-fetch-requests/{id}/return | 출발 후 확보량이 0이거나 이동 중 해제된 담당자가 복귀를 기록한다. |
+| POST /stock-fetch-requests/{id}/release | 총괄 또는 도착 매장 부매니저가 reason을 남기고 미완료 업무를 해제한다. 응답은 CANCELLED다. |
+
+아래의 기존 지원 API 초안은 위 구현 경로로 대체한다. 현장 업무 간 상태가 충돌하면 409를 반환한다.
+
 **Base URL:** `/api/v1` · **기준일:** 2026-11-05  
 [확정] 대화에서 확정한 경로·비즈니스 규칙 / [권장] 구현 편의를 위한 DTO·예외/멱등 상세 / [미결] 정책 결정이 필요한 API는 별도 표시한다.
 
@@ -32,8 +49,8 @@
 
 ```json
 {
-  "code": "STOCK_REQUEST_ALREADY_CLAIMED",
-  "message": "이미 다른 직원이 수락한 요청입니다.",
+  "code": "STOCK_FETCH_INVALID_STATE",
+  "message": "현재 가져오기 요청 상태에서는 처리할 수 없습니다.",
   "timestamp": "2026-11-05T09:22:00Z",
   "traceId": "example-trace-id",
   "fieldErrors": []
@@ -420,135 +437,74 @@ Access Bearer 전용이며 등록·수정은 ACTIVE MANAGER, 일반 조회는 AC
 - `StockRecord`에는 직접 수량 변경 API를 두지 않는다. `StockVerification`을 거쳐 갱신한다.
 - 활성 위치에 레코드가 전혀 없는 경우도 UI가 미확인으로 볼 수 있도록 null DTO 합성 [권장].
 
+**구현(2026-12-10):** ACTIVE 계정의 공통 조회로, 근무 중 여부·소속 매장으로 조회를 제한하지 않는다. 부모 상품과 옵션이 모두 활성이어야 하며 없거나 비활성이면 404 PRODUCT_VARIANT_NOT_FOUND다. 0 이하 ID는 400이다. 응답은 `{productVariantId,locations:[...]}`이며 각 위치에 `storageLocationId,name,type,storeId,lastVerifiedQuantity,lastVerifiedAt,lastVerifiedBy`를 제공한다. 활성 위치 전체를 위치 id ASC로 한 번씩 반환하고 위치가 없으면 빈 배열이다. 페이지·storeId 필터·includeInactive 옵션은 이번 범위에 없다. 활성 기준은 기존 보관 위치 API와 같은 위치 자체 active이며 소속 매장 비활성화를 자동 전파하지 않는다. LEFT JOIN으로 레코드 미생성 위치의 확인 필드를 모두 null로 합성하며 조회는 쓰기를 수행하지 않는다. 시각은 UTC ISO 8601이다. V13에서 공용 창고 가져오기 및 직접 확인 API를 추가했으며 5절을 따른다.
+
 ### 4.4 최근 조회 — GET `/products/recent`
 
 직원이 `GET /product-variants/{id}`로 **실제 상세 조회에 성공한 옵션 ID**를 Redis LIST 앞에 이동한다. 같은 ID의 기존 항목 제거 → LPUSH → LTRIM 10개 → TTL 7일. 가능한 경우 원자적으로 실행한다. Redis 오류면 상품 상세 조회는 정상 200으로 마친다. 최근 목록 조회는 자체적으로 조회 기록을 갱신하지 않는다.
 
 ---
 
-## 5. StockCheckRequest · StockVerification
+## 5. 상품 가져오기 요청 생성·조회·수락 및 가져오기 완료·이력 저장
 
-### 5.1 엔드포인트
+2026-12-10 확정: 기존 단순 재고 확인 요청 설계를 공용 창고 가져오기로 변경한다. INTERNAL 출발 요청과 매장 간 이동, 수령자 확인 API는 제공하지 않는다. 완료자는 수락자 본인이다.
 
-| Method | Endpoint | 권한 | 기능 |
-|---|---|---|---|
-| POST | `/stock-check-requests` | 현재 WORKING 직원 | 재고 확인 요청 생성 |
-| GET | `/stock-check-requests` | 요청자/현재 담당 매장 직원/매장 관리자/총괄 | 업무 목록 |
-| GET | `/stock-check-requests/{id}` | 요청/담당/관계자 | 업무 상세 |
-| POST | `/stock-check-requests/{id}/accept` | responsibleStore 현재 WORKING 직원 | 한 명만 수락 |
-| POST | `/stock-check-requests/{id}/complete` | 수락 담당 직원 | 확인 이력·마지막 확인값·완료 원자 처리 |
-| POST | `/stock-check-requests/{id}/cancel` | [미결] | 상태별 취소 정책 확정 후 |
+| Method | 경로(`/api/v1`) | 권한/기능 |
+|---|---|---|
+| POST | `/stock-fetch-requests` | 현재 WORKING 직원의 공용 창고 가져오기 요청 |
+| GET | `/stock-fetch-requests?storeId=...&page=0&size=20` | 해당 매장 현재 근무자/담당 부매니저/MANAGER의 전체 상태 이력 |
+| GET | `/stock-fetch-requests/me?page=0&size=20` | ACTIVE 본인이 생성한 요청 이력(퇴근 후에도 조회) |
+| GET | `/stock-fetch-requests/{id}` | 요청자·수락자 또는 위 매장 조회 권한자 |
+| POST | `/stock-fetch-requests/{id}/accept` | 도착 매장 현재 WORKING 직원 한 명 수락 |
+| POST | `/stock-fetch-requests/{id}/pickup` | 수락자 본인이 확보 수량·창고 잔여 확인값 기록 후 출발 |
+| POST | `/stock-fetch-requests/{id}/complete` | 수락자 본인이 전달 완료 처리, 본문 없음 |
+| POST | `/stock-verifications` | 현재 WORKING 직원의 직접 수량 확인·이력 저장 |
 
-### 5.2 요청 생성 — POST `/stock-check-requests`
+Bearer 전용이다. 본문의 actor/store/time 위조 필드는 400이다. page>=0, size1~100, id DESC이며 목록은 `{content,page,size,totalElements,totalPages}`다. 역할만으로 수락·완료 명령을 우회하지 않는다.
 
-```json
-{
-  "productVariantId": 1002,
-  "storageLocationId": 4,
-  "priority": "URGENT"
-}
-```
+### 5.1 가져오기 요청 생성
 
 ```json
-{
-  "id": 3001,
-  "productVariantId": 1002,
-  "storageLocationId": 4,
-  "requestedBy": 101,
-  "requestingStoreId": 1,
-  "responsibleStoreId": 1,
-  "priority": "URGENT",
-  "status": "REQUESTED",
-  "assignedTo": null,
-  "requestedAt": "2026-11-05T07:20:00Z"
-}
+{"productVariantId":1002,"storageLocationId":4,"requestedQuantity":5}
 ```
 
-**서버 결정 규칙:**
+201 응답은 요청 DTO다. 요청자와 destinationStoreId는 서버가 현재 근무 상태로 정한다. 활성 상품/옵션·활성 SHARED_EXTERNAL 위치·활성 현재 매장을 검증한다. 내부 위치는 400 STOCK_FETCH_SHARED_ONLY다. 마지막 확인값이 없거나 부족해도 요청을 허용하며 재고를 예약/차감하지 않는다. 생성 재시도 멱등 키와 우선순위·취소·재배정은 이번 범위에 없다.
 
-1. `@AuthenticationPrincipal`에서 요청자 ID 확보. ACTIVE와 **실제 체크인·WORKING 상태**를 검증.
-2. 옵션/위치 존재·활성 여부 검증; [권장] 위치를 말단 위치로 제한.
-3. `requestingStoreId = CurrentWorkStatus.currentStoreId`를 스냅샷으로 저장.
-4. INTERNAL 위치면 `responsibleStoreId = StorageLocation.storeId`, SHARED_EXTERNAL이면 `responsibleStoreId = requestingStoreId`.
-5. 요청 REQUESTED를 저장하고 해당 담당 매장의 현재 WORKING 직원에게 Notification/Delivery 작업 생성.
-6. DB 커밋 후 Worker가 푸시 전송. 별도 미수락 에스컬레이션 스케줄러 대상 등록.
+### 5.2 조회·단독 수락
 
-### 5.3 동시 수락 — POST `/stock-check-requests/{id}/accept`
+수락은 User 잠금 및 현재 근무 잠금 읽기 → Request FOR UPDATE → 현재 근무 매장·활성 마스터 검사 → REQUESTED에서 ACCEPTED 전이로 처리한다. 서로 다른 직원의 동시 수락은 한 명만 성공하고 나머지는 409 STOCK_FETCH_INVALID_STATE다. 같은 수락자가 ACCEPTED에서 재전송하면 원래 수락 시각을 유지한다. 다른 매장은 403 STORE_ACCESS_DENIED, 미근무는 409 WORKING_REQUIRED다.
 
-**Request:** 본문 없음. 로그인한 직원만 담당자로 지정한다.
-
-```sql
-UPDATE stock_check_requests
-SET status = 'ACCEPTED',
-    assigned_to = :userId,
-    accepted_at = CURRENT_TIMESTAMP(6)
-WHERE id = :requestId
-  AND responsible_store_id = :currentStoreId
-  AND status = 'REQUESTED'
-  AND assigned_to IS NULL;
-```
-
-- 변경 행 수 **1**: 성공, 200 + 요청 DTO.
-- 변경 행 수 **0**: 요청 없음 404, 담당 매장/자격 위반 403, 이미 다른 직원 수락 409 등 사후 안전하게 구분.
-- DB는 동일 행 UPDATE 경쟁을 직렬화한다. 요청 상태를 SELECT한 뒤 단순히 JPA `save()`하는 로직만으로는 충분하지 않다.
-- **현재 근무 자격 확인과 UPDATE 사이**에 체크아웃·지원 이동이 끼지 않게 **직원 User 행 잠금/공통 직렬화 규칙** 등으로 보호한다. 동시에 발생하는 일은 DB 통합 테스트로 확인.
-- 같은 직원의 재시도 멱등 정책은 [권장]이고, 이미 COMPLETED된 요청을 과거 수락 성공으로 되돌려 표현하지 않는다.
-
-### 5.4 확인 완료 — POST `/stock-check-requests/{id}/complete`
+### 5.3 확보 후 출발 및 수량 확인 이력
 
 ```json
-{
-  "verifiedQuantity": 12,
-  "note": "143 창고 안쪽 선반에서 확인"
-}
+{"actualQuantity":3,"remainingQuantity":7,"note":"창고 잔여 수량 직접 확인"}
 ```
 
-**200 OK** (요약 예시)
+actualQuantity는 0~requestedQuantity, remainingQuantity는 직접 확인한 창고 잔여 수량>=0이다. 1개 이상 확보하면 IN_TRANSIT, 0개면 UNAVAILABLE로 즉시 종료한다. 확보 본인 이외에는 403 STOCK_FETCH_NOT_ASSIGNED다.
+
+한 트랜잭션에서 요청의 실제 수량/상태/출발 시각, StockVerification(창고 잔여 수량), StockRecord의 수량/확인자/시각을 저장한다. 요청별 확인 이력 FK는 UNIQUE다. 같은 수락자의 동일 본문 재전송은 이력·최신값을 다시 쓰지 않는다. 이후 다른 직원이 더 최근 수량을 기록한 상태도 재전송으로 덮어쓰지 않는다. 다른 내용 재전송은 409다.
+
+### 5.4 가져오기 완료 및 이력 저장
+
+IN_TRANSIT에서 수락한 직원 본인만 COMPLETED로 전이할 수 있다. 요청자·같은 매장 다른 직원·총괄은 대신 완료할 수 없다. 현재 도착 매장 WORKING을 검사하며 수락자는 완료까지 근무 종료할 수 없다. 일부 전달도 그 요청을 종료하고 부족분을 별도 남기지 않는다.
+
+완료 시 completedAt을 저장한다. 요청·실제 수량·담당자·생성/수락/출발/완료 시각·메모는 요청 행에 보존하며 GET 목록/상세에서 이력을 조회한다. 완료 재전송은 최초 completedAt을 보존한다. 공용 재고 재차감·도착 매장 재고 자동 가산은 하지 않는다. 이미 COMPLETED인 본인 재전송은 퇴근 후에도 같은 완료 결과를 반환한다.
+
+응답 DTO 필드: `id,productVariantId,storageLocationId,requestedBy,destinationStoreId,requestedQuantity,actualQuantity,remainingQuantity,assignedTo,status,note,requestedAt,acceptedAt,departedAt,completedAt`. 실제 수량과 관련 시각은 확보 전 null이며 모든 시각은 UTC다.
+
+### 5.5 직접 마지막 확인값 갱신
 
 ```json
-{
-  "requestId": 3001,
-  "status": "COMPLETED",
-  "verification": {
-    "id": 4001,
-    "productVariantId": 1002,
-    "storageLocationId": 4,
-    "verifiedQuantity": 12,
-    "verifiedBy": 102,
-    "verifiedAt": "2026-11-05T07:30:00Z"
-  },
-  "stockRecord": {
-    "productVariantId": 1002,
-    "storageLocationId": 4,
-    "lastVerifiedQuantity": 12,
-    "lastVerifiedAt": "2026-11-05T07:30:00Z"
-  }
-}
+{"productVariantId":1002,"storageLocationId":4,"verifiedQuantity":12,"note":"직접 확인"}
 ```
 
-**동일 MySQL 트랜잭션에서:**
+201 응답: `{id,stockFetchRequestId:null,productVariantId,storageLocationId,verifiedQuantity,verifiedBy,verifiedAt,note}`. 실제 수량만 입력하고 확인 시각과 확인자는 서버가 기록한다. 현재 근무 매장 내부 위치 또는 공용 위치만 허용하며 상품/옵션/위치/현재 매장 활성 검사를 한다. 이력 생성과 마지막값 갱신은 원자적이다. 요청 없는 직접 확인을 반복하면 새로운 관찰 이력이 남는다. 조회는 기존 GET `/product-variants/{id}/stock-records`를 사용한다.
 
-1. 요청 행 잠금 및 `ACCEPTED`, assignee==본인, 실제 currentStore==responsibleStoreId 확인.
-2. 요청 중복 완료 여부/이전 StockVerification 존재 여부 검사.
-3. 서버 확정 시각과 수량 `>=0`으로 StockVerification INSERT.
-4. `(variantId,locationId)` UNIQUE인 StockRecord를 안전하게 UPSERT/UPDATE. 최초 동시 생성 시 UNIQUE 충돌 해결; 기존 행은 충돌 방지(행 잠금/버전/조건부 UPDATE).
-5. StockCheckRequest를 COMPLETED로 변경하고 completedAt 기록.
-6. 요청자에 대한 Notification과 NotificationDelivery INSERT.
-7. COMMIT. Worker의 외부 푸시 호출은 **트랜잭션 밖**에서 실행.
+### 5.6 근무 종료 제한 및 후속 범위
 
-**정합성 조건:** 확인 이력 생성만 성공하고 마지막값 갱신이 실패했다면 모두 롤백. 같은 요청으로 동시에 두 완료 요청이 들어오면 `stock_verifications.stock_check_request_id UNIQUE` 및 요청 상태 검사로 하나만 완료. 마지막 확인값의 ‘최신’은 서버가 성공 처리한 순서라는 MVP 정의가 있으며, 실제 창고 관찰 시점이 다르다면 향후 별도 `observedAt`이 필요하다.
+수락자의 ACCEPTED/IN_TRANSIT 업무가 하나라도 있으면 실제 체크아웃과 직원 입력 없는 운영 승인 종료는 409 STOCK_FETCH_UNFINISHED다. User 잠금과 최신 잠금 읽기로 수락·근무 종료의 경합을 제어한다. 이미 종료된 출퇴근의 과거 승인/기존 멱등 응답은 유지한다.
 
-### 5.5 미수락 에스컬레이션 [권장]
-
-```sql
-SELECT id
-FROM stock_check_requests
-WHERE status = 'REQUESTED'
-  AND escalated_at IS NULL
-  AND requested_at <= :threshold;
-```
-
-스케줄러가 대상을 잠금/조건부 UPDATE 후 한 번만 부매니저 알림을 생성한다. 미수락 경과 시간(예: 5분, 10분)은 **확정하지 않음**. 요청 완료·취소 후 늦은 알림을 보내지 않도록 전송 시점에도 검증한다.
+상품·위치 비활성화 후에도 기존 수락자가 업무를 마칠 수 있다. 인력 지원 이동 연계, 알림함·푸시·SSE, 미수락 에스컬레이션과 프론트는 후속이며 이번 API가 전송까지 구현했다는 의미는 아니다.
 
 ---
 
@@ -668,10 +624,10 @@ WHERE id = :requestId
   "content": [
     {
       "id": 9001,
-      "type": "STOCK_CHECK_REQUESTED",
-      "title": "새 재고 확인 요청",
+      "type": "STOCK_FETCH_REQUESTED",
+      "title": "새 상품 가져오기 요청",
       "body": "143 창고의 홈 유니폼 L을 확인해 주세요.",
-      "targetType": "STOCK_CHECK_REQUEST",
+      "targetType": "STOCK_FETCH_REQUEST",
       "targetId": 3001,
       "readAt": null,
       "createdAt": "2026-11-05T07:30:00Z"
@@ -704,7 +660,7 @@ WHERE id = :requestId
 ```text
 id: 9001
 event: notification-created
-data: {"notificationId":9001,"type":"STOCK_CHECK_REQUESTED"}
+data: {"notificationId":9001,"type":"STOCK_FETCH_REQUESTED"}
 
 ```
 
@@ -743,10 +699,12 @@ data: {"notificationId":9001,"type":"STOCK_CHECK_REQUESTED"}
 | `INVALID_CHECKOUT_TIME_UNIT` | 400 | 18:15 등 30분 단위 아님 |
 | `PRODUCT_NOT_FOUND` / `PRODUCT_VARIANT_NOT_FOUND` | 404 | 상품/옵션 없음 |
 | `STORAGE_LOCATION_NOT_FOUND` | 404 | 위치 없음 |
-| `STOCK_REQUEST_NOT_FOUND` | 404 | 재고 확인 요청 없음 |
-| `STOCK_REQUEST_ALREADY_CLAIMED` | 409 | 다른 직원이 선점 |
-| `STOCK_REQUEST_INVALID_STATUS` | 409 | 현재 상태에서 전이 불가 |
-| `STOCK_REQUEST_STORE_MISMATCH` | 403 | 담당 매장 근무 직원이 아님 |
+| `STOCK_FETCH_NOT_FOUND` | 404 | 상품 가져오기 요청 없음 |
+| `STOCK_FETCH_INVALID_STATE` | 409 | 이미 수락/종료되었거나 다른 확보 내용으로 재전송 |
+| `STOCK_FETCH_NOT_ASSIGNED` | 403 | 수락자 본인만 확보/완료 가능 |
+| `STOCK_FETCH_SHARED_ONLY` | 400 | 공용 창고 출발 요청만 허용 |
+| `STOCK_FETCH_UNFINISHED` | 409 | 미완료 가져오기 배정으로 근무 종료 불가 |
+| `WORKING_REQUIRED` | 409 | 현재 근무 중이어야 하는 명령 |
 | `INVALID_VERIFIED_QUANTITY` | 400 | 수량 음수 |
 | `STOCK_VERIFICATION_CONFLICT` | 409 | 완료 결과 중복·최신값 갱신 충돌 |
 | `SUPPORT_REQUEST_NOT_FOUND` | 404 | 지원 요청 없음 |
@@ -771,11 +729,11 @@ data: {"notificationId":9001,"type":"STOCK_CHECK_REQUESTED"}
 | 같은 직원 같은 근무일 동시 일정 생성 | 하나만 성공, 하나 409 |
 | 직원 실제 18:12 체크아웃/운영 18:00 승인 | 원본과 운영 시각 모두 유지 |
 | 이미 지원 매장으로 이동 중인 직원 체크아웃 | 409 |
-| 공용 143 창고 요청 | 요청자 현재 근무 매장을 responsibleStoreId로 저장 |
+| 공용 143 창고 요청 | 요청자 현재 근무 매장을 destinationStoreId로 저장 |
 | 같은 재고 요청을 직원 20명이 동시에 수락 | 정확히 1명 성공 |
 | 서로 다른 지원 요청에 같은 직원 동시 배정 | 활성 배정 1개만 남음 |
 | 요청 정원 1명인데 부매니저 둘이 동시 배정 | 정원 1명 준수 |
-| 확인 완료 중 StockRecord 갱신 예외 | 전체 트랜잭션 롤백 |
+| 가져오기 출발 중 StockRecord 갱신 예외 | 요청/확인 이력/최신값 전체 롤백 |
 | Redis 다운 중 상품 조회 | 상품 조회 200, 최근 조회는 유예 |
 | 푸시 서버 다운 중 재고 완료 | 업무 커밋 완료, Delivery 재시도 |
 | 알림 타인 접근/매장 범위 우회 | 403/404 정책대로 거부 |

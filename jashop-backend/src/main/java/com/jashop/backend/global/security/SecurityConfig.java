@@ -82,7 +82,9 @@ public class SecurityConfig {
                         "/api/v1/attendances", "/api/v1/attendances/**",
                         "/api/v1/checkout-notices", "/api/v1/checkout-notices/**",
                         "/api/v1/products", "/api/v1/products/**", "/api/v1/product-variants", "/api/v1/product-variants/**",
-                        "/api/v1/storage-locations", "/api/v1/storage-locations/**"))
+                        "/api/v1/storage-locations", "/api/v1/storage-locations/**",
+                        "/api/v1/stock-fetch-requests", "/api/v1/stock-fetch-requests/**",
+                        "/api/v1/stock-verifications", "/api/v1/stock-verifications/**", "/api/v1/operations/**"))
                 .oauth2ResourceServer(resource -> resource
                         .jwt(jwt -> jwt.decoder(decoder).jwtAuthenticationConverter(token -> {
                             Long userId = Long.valueOf(token.getSubject());

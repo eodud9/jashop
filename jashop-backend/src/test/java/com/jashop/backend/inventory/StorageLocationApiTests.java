@@ -311,7 +311,7 @@ class StorageLocationApiTests extends JwtTestSupport {
             sql.executeUpdate("INSERT INTO product_variants(product_id,sku,created_at,updated_at) VALUES (1,'FAN',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))");
         }
         var flyway = Flyway.configure().dataSource(url, "root", mysql.getPassword()).locations("classpath:db/migration").load();
-        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(1);
+        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(4);
         try (var c = DriverManager.getConnection(url, "root", mysql.getPassword()); var sql = c.createStatement()) {
             try (var rows = sql.executeQuery("SELECT name,type,store_id FROM storage_locations ORDER BY id")) {
                 assertThat(rows.next()).isTrue(); assertThat(rows.getString(1)).isEqualTo("외부창고");

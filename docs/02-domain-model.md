@@ -1,5 +1,14 @@
 # 02. 도메인 모델 및 비즈니스 규칙
 
+## 현재 제품 기준 — 활동과 현장 위치 합성
+
+- Attendance가 근무의 기준이다. 기본 소속은 인가에 사용한다. 일정 매장은 지원 출발 전과 복귀 후 배치의 기준이다.
+- FieldActivity는 일반 업무와 지원 배정을 기록한다. 배정은 ASSIGNED, 본인 출발은 OUTBOUND, 업무 완료 후 복귀 중은 RETURNING, 복귀 확인은 COMPLETED다. 지원은 ARRIVED에서 지원 매장에 근무한다.
+- SupportRequest는 두 매장의 요청·결정·정원을 저장한다. 승인과 직원별 배정 생성은 한 트랜잭션에서 처리한다.
+- StockFetchRequest는 창고로 출발한 시각과 확보 불가 뒤 복귀한 시각을 기록한다. 새 화면은 출발을 따로 기록한다. 기존 확보 API의 호출 계약을 유지한다.
+- 직원 행을 잠근 상태에서 일반 업무·지원·가져오기·근무 종료의 충돌을 검증한다. 지원 매장에 도착한 직원은 현지 업무를 할 수 있다. 지원 복귀 전 현지 업무를 끝내야 한다.
+- StaffBoardService는 권한별 응답을 만든다. 지원을 보낸 팀에는 지원 장소와 시작 시각을 제공한다. 현지 업무 ID·업무명·외근 장소는 제외한다.
+
 **기준:** 2026-11-05 · [확정] 비즈니스 요구 / [권장] 구현 전략 / [미결] 정책 결정을 구분한다. 모든 저장과 API는 `/api/v1` 및 MySQL을 업무 진실 원천(Source of Truth)으로 사용한다.
 
 **구현 범위(2026-11-11 코드 기준):** 17개 목표 엔티티 중 Store와 User 영속성을 구현했다.
@@ -14,7 +23,7 @@ User는 가입 대기 생성·역할/상태 enum·Repository까지 구현했다.
 | Identity & Store | User, Store, AuthSession | 사용자 자격·매장 소속·Refresh 세션 수명주기 |
 | Workforce | WorkSchedule, Attendance, CheckOutNotice | 예정 근무, 실제 출퇴근 원본, 퇴근 안내/운영 승인 |
 | Support | SupportRequest, StaffAssignment | 매장 간 지원 요청·직원 이동 및 복귀 |
-| Catalog & Stock | Product, ProductVariant, StorageLocation, StockRecord, StockCheckRequest, StockVerification | 상품 옵션·위치·마지막 수동 확인값·확인 업무·이력 |
+| Catalog & Stock | Product, ProductVariant, StorageLocation, StockRecord, StockFetchRequest, StockVerification | 상품 옵션·위치·마지막 수동 확인값·확인 업무·이력 |
 | Notification | Notification, PushSubscription, NotificationDelivery | 알림함, 브라우저 구독, 비동기 전송·재시도 |
 
 **업무 도메인은 총 17개 MySQL 테이블**이다. 초기 관리자 일회성 생성 보호용 운영 테이블 `manager_bootstrap`은 별도로 추가했다(D-20261110-01). 목표는 업무 17개 + 운영 1개이며 Flyway 이력은 별도다.
@@ -168,7 +177,9 @@ public record CurrentWorkStatus(
 | 체크인 중 | ARRIVED | WORKING / StaffAssignment.toStoreId |
 | 체크인 중 | RETURNING | RETURNING / store=null |
 
-이 로직을 `AttendanceService`, `StockCheckRequestService`, `SupportService`, `NotificationRecipientResolver`에서 중복 작성하지 말고 `CurrentWorkStatusService`로 일원화한다. DB 상태의 시점 일관성이 필요한 명령에서는 같은 잠금·트랜잭션 안에서 조회한다. 화면용 GET의 즉시 계산과 업무 명령의 원자적 자격 검사는 책임이 다르다.
+이 로직을 `AttendanceService`, `StockFetchService`, `SupportService`, `NotificationRecipientResolver`에서 중복 작성하지 말고 `CurrentWorkStatusService`로 일원화한다. DB 상태의 시점 일관성이 필요한 명령에서는 같은 잠금·트랜잭션 안에서 조회한다. 화면용 GET의 즉시 계산과 업무 명령의 원자적 자격 검사는 책임이 다르다.
+
+**구현(2026-12-10):** `staffing.application.CurrentWorkStatusService.current(userId)`는 내부 공통 조회 서비스다. ACTIVE 사용자만 판정하며 `closedAt IS NULL`인 Attendance와 일정 매장을 한 쿼리로 조회한다. 없으면 OFF_DUTY/null, 하나면 WORKING/일정 매장, 둘 이상이면 ATTENDANCE_INVALID_STATE다. 소속 매장·예정 출퇴근 시각·날짜 경과·매장 비활성 여부로 실제 근무를 임의 종료하지 않는다. 운영 승인 종료도 closedAt으로 OFF_DUTY에 반영한다. 지원 배정이 없어 MOVING/RETURNING은 아직 반환하지 않으며 새 HTTP API는 추가하지 않는다. 명령은 currentForUpdate(userId)를 사용한다. 이 메서드는 기존 트랜잭션을 요구하며 User 행 잠금과 미종료 근무의 최신 잠금 읽기로 수락·체크아웃 경합을 직렬화한다.
 
 ## 6. 상품 및 재고 확인 모델
 
@@ -201,32 +212,36 @@ public record CurrentWorkStatus(
 - StockRecord는 **POS 가용 수량이 아니며 판매 수량 자동 차감 대상도 아니다**.
 - 직원이 StockRecord를 직접 PUT/PATCH하는 공개 API는 두지 않는다.
 
-### StockCheckRequest
+**구현(2026-12-10):** V12로 StockRecord 테이블과 JPA 매핑을 추가했다. 수량/확인 시각/확인자는 모두 NULL 또는 모두 NOT NULL이며 음수 수량·음수 version은 DB CHECK로 거부한다. 조회는 활성 위치를 기준으로 LEFT JOIN하여 미생성 행도 미확인 DTO로 반환하며 DB 행을 만들지 않는다. V13에서 직접 확인 및 가져오기 출발의 확인 이력·수량 갱신 명령을 추가했다.
+
+### StockFetchRequest — 공용 창고 상품 가져오기
+
+확정 변경(2026-12-10): 단순 재고 확인 요청을 대체한다. 내부 창고 가져오기와 매장 간 상품 이동은 범위에서 제외한다. 출발지는 SHARED_EXTERNAL만, 도착 매장은 생성 당시 요청자의 현재 근무 매장으로 서버가 고정한다.
 
 ```mermaid
 stateDiagram-v2
     [*] --> REQUESTED
-    REQUESTED --> ACCEPTED: 담당 매장 현재 근무 직원 1명 수락
-    REQUESTED --> CANCELLED: 권한자 취소 [세부 미결]
-    ACCEPTED --> COMPLETED: 담당자 확인 결과 등록
-    ACCEPTED --> CANCELLED: 취소/업무 해제 [세부 미결]
+    REQUESTED --> ACCEPTED: 요청 매장 현재 근무 직원 한 명 수락
+    ACCEPTED --> IN_TRANSIT: 확보 수량·창고 잔여 확인 수량 기록 후 출발
+    ACCEPTED --> UNAVAILABLE: 확보 수량 0으로 종료
+    IN_TRANSIT --> COMPLETED: 수락한 직원 본인이 전달 완료
 ```
 
-- 필드: `productVariantId`, `storageLocationId`, `requestedBy`, `requestingStoreId`, `responsibleStoreId`, `priority`, `status`, `assignedTo`, `requestedAt`, `acceptedAt`, `completedAt`, `escalatedAt`.
-- `requestingStoreId`: 생성 당시 요청 직원의 **현재 근무 매장** 스냅샷.
-- `responsibleStoreId`: INTERNAL이면 위치 소속 매장, SHARED_EXTERNAL이면 요청 직원의 현재 근무 매장.
-- 알림 수신자는 담당 매장에 현재 체크인한 WORKING 직원. MOVING/RETURNING은 제외.
-- 수락 시 자격은 **수락 순간**에 다시 검사한다. 화면에서 수락 버튼이 보였다는 사실만으로 허용하면 안 된다.
-- 동시 수락 SQL: `UPDATE ... SET status='ACCEPTED', assigned_to=? WHERE id=? AND status='REQUESTED' AND assigned_to IS NULL`. 영향 행 수 1 → 성공, 0 → 충돌/상태 재검증.
-- [미결] 이미 ACCEPTED인 담당자의 매장 이동·체크아웃과 요청 완료의 관계. 정책 확정 전 조용히 배정 권한을 바꾸지 않는다.
+- requestedQuantity는 1 이상이며 불변이다. actualQuantity는 확보 시 입력하고 0~요청 수량이다. 일부만 확보해도 전달 후 종료하며 부족분에 대한 후속 요청을 자동 생성하지 않는다.
+- 수락·확보·완료 시 ACTIVE/WORKING 및 요청 당시 도착 매장 일치를 서버에서 재검증한다. MANAGER나 요청자도 수락자 대신 완료할 수 없다. 이전의 ‘요청 매장 직원 누구나 수령 확인’ 정책은 폐기한다.
+- ACCEPTED/IN_TRANSIT 수락자는 직원 체크아웃과 부매니저의 운영 종료 모두 차단한다. 완료 또는 확보 불가 종료 후 해제한다. User 행 잠금을 수락·완료·근무 종료가 공유한다.
+- 출발 기록은 실제 가져오는 수량과 창고의 실제 잔여 확인 수량을 구분한다. 재고를 예약하거나 마지막 확인값에서 요청 수량을 자동 차감하지 않는다. 전달 완료 때도 내부 창고 수량을 자동 증가시키지 않는다.
+- 수락 후 상품/위치가 비활성화돼도 이미 시작한 업무는 확보·완료할 수 있다. 신규 요청/수락은 활성 마스터·활성 요청 매장만 허용한다.
+- 같은 담당자의 동일 확보 본문 재전송과 완료 재전송은 추가 이력 없이 현재 결과를 반환한다. 다른 확보 내용으로 덮어쓰기·재배정·취소는 이번 범위에 없다. 생성 재시도는 새 요청이므로 자동 재전송하지 않는다.
 
-### StockVerification — 불변 확인 이력
+### StockVerification — 직접 확인한 수량의 불변 이력
 
-- 확인 수량 `verifiedQuantity>=0`, 위치·옵션·확인자·서버 확인 시각·메모를 저장.
-- `stockCheckRequestId`는 NULL 가능(수동/정기 확인의 미래 확장). 값이 있으면 **UNIQUE**: 요청당 완료 이력 최대 하나.
-- 한 트랜잭션에서 요청 상태 검증 → 확인 이력 INSERT → 마지막 확인값 UPSERT/UPDATE → 요청 완료 → 알림/전송 작업 INSERT를 수행한다.
-- StockRecord 최초 생성 경쟁에는 UNIQUE 키와 DB의 삽입 충돌 처리를 사용한다. 이미 존재하는 행은 원자적 UPDATE 또는 버전/행 잠금으로 갱신.
-- [권장] `verifiedAt`은 완료 요청을 서버가 정상 처리한 시각. 실제 창고 관찰 시각이 별개라면 `observedAt` 추가를 별도 결정. 마지막 확인값은 **서버가 확정한 순서**를 기준으로 삼는 MVP 한계가 있다.
+- 단순 확인 요청 없이도 직원이 수량을 직접 기록한다. verifiedQuantity>=0이며 시각·확인자는 서버 Clock/인증 사용자로 기록한다. 클라이언트는 다른 사람이나 시각을 지정할 수 없다.
+- 현재 WORKING 직원은 자신의 현재 근무 매장 내부 위치 및 공용 위치를 확인할 수 있다. 소속 매장으로 권한을 대신하지 않는다.
+- stockFetchRequestId는 선택이며 값이 있으면 UNIQUE다. 가져오기 출발 때 창고 잔여 수량 확인과 연계하며, 직접 확인은 NULL이다.
+- 동일 트랜잭션에서 확인 이력과 마지막 확인값을 저장한다. 가져오기 출발이면 요청 상태/실제 수량도 함께 변경한다. 실패하면 전부 롤백한다.
+- User/근무 → Store(신규 요청·직접 확인) → Product → Variant → Location → Record 순서의 잠금을 사용한다. 가져오기 상태 전이는 근무 읽기 후 Request를 먼저 잠근다. 동일 옵션 확인 쓰기의 Product/Variant 잠금이 최초 StockRecord INSERT도 직렬화한다.
+- 최신값은 서버 처리 순서이며 과거 이력은 덮어쓰지 않는다. 조회만 할 때는 기존처럼 누락 레코드를 null로 합성한다.
 
 ## 7. 알림·푸시·전송 작업
 
@@ -261,8 +276,9 @@ stateDiagram-v2
 | 지원 요청 응답 | `UPDATE ... WHERE status='REQUESTED'` | 승인/거절 둘 중 하나만 성공 |
 | 직원 다중 배정 | SupportRequest 잠금 → User ID 오름차순 잠금 → 활성 배정 검사 | 요청 정원과 직원 중복 활성 배정 차단 |
 | 도착/복귀 | User + StaffAssignment 상태 검증 후 전이 | 실제 근무 위치 계산 일관성 |
-| 재고 요청 수락 | User 근무 자격 검사 + StockCheckRequest 조건부 UPDATE | 담당 직원 하나만 수락 |
-| 재고 확인 완료 | 요청 상태 잠금 → 이력 UNIQUE → Record 단일 최신값 갱신 | 이력/최신값/완료/알림 기록 원자성 |
+| 가져오기 요청 수락 | User/현재 근무 잠금 읽기 → StockFetchRequest 행 잠금 | 담당 직원 하나만 수락 |
+| 가져오기 출발 | 요청 잠금 → Product/Variant/Location → 이력 UNIQUE → Record | 실제 수량/잔여 확인 이력/최신값 원자성 |
+| 가져오기 완료 | 수락자 User/현재 근무 → 요청 잠금 | 수락자 본인만 완료, 최초 완료 시각 보존 |
 | 푸시 발송 | 짧은 DB 트랜잭션에서 Delivery 선점 → 잠금 해제 → 외부 호출 | 다중 Worker 중복 선점 억제, 장애 후 복구 |
 
 **잠금 순서의 일관성:** 요청에서 사용하는 User와 SupportRequest 잠금 순서는 API 전체에서 통일해야 한다. 특히 체크아웃, 지원 배정, 재고 수락 등 **현재 근무 자격이 변하는 명령** 사이의 경쟁을 통합 테스트한다. 비관적 잠금이 데드락을 완전히 제거하는 것은 아니다.
@@ -271,9 +287,9 @@ stateDiagram-v2
 
 | 이벤트 | 수신자 | 발송 기준 |
 |---|---|---|
-| STOCK_CHECK_REQUESTED | responsibleStoreId에 현재 WORKING 직원 | 요청 생성 당시 수신자 선택, 실제 푸시 직전 유효성 검증 |
-| STOCK_CHECK_ACCEPTED / COMPLETED | 요청자 | 요청/완료 이벤트별 개별 알림 |
-| STOCK_CHECK_ESCALATED | 담당 매장 부매니저 | 설정 시간 미수락 + 중복 통지 방지 |
+| STOCK_FETCH_REQUESTED | destinationStoreId에 현재 WORKING 직원 | 요청 생성 당시 수신자 선택, 실제 푸시 직전 유효성 검증 |
+| STOCK_FETCH_ACCEPTED / COMPLETED | 요청자 | 요청/완료 이벤트별 개별 알림 |
+| STOCK_FETCH_ESCALATED | 담당 매장 부매니저 | 설정 시간 미수락 + 중복 통지 방지 |
 | SUPPORT_REQUESTED | targetStoreId 부매니저 | 지원 요청 생성 |
 | SUPPORT_APPROVED / REJECTED | 요청자 | 승인/거절 |
 | SUPPORT_ASSIGNED | 배정 직원 | 실제 지원 배정 |
@@ -289,7 +305,7 @@ SSE는 단순한 변경 이벤트를 보내며 실제 업무 상태는 REST 재�
 
 1. 경기일 `endAt=null`을 허용하고 한 근무일의 중복 일정 생성은 거부한다.
 2. 체크인/체크아웃 실제 시각이 승인 시각/운영 기록으로 덮이지 않는다.
-3. 동일 요청에 다수 직원이 수락하면 한 명만 변경 행 수 1을 얻는다.
+3. 동일 요청에 다수 직원이 수락하면 한 명만 REQUESTED에서 ACCEPTED로 전이한다.
 4. 서로 다른 지원 요청에서 같은 직원을 동시에 배정해도 활성 배정은 하나다.
 5. 지원 매장 도착·이동·복귀·체크아웃의 현재 근무 위치가 각 순간에 정확하다.
 6. 공용 창고는 매장별 사본을 만들지 않는다. 0과 null을 구분한다.

@@ -1,5 +1,12 @@
 # 03. MySQL 논리 ERD · 컬럼 사전 · 제약/인덱스
 
+## V14 물리 스키마
+
+- support_requests는 요청 매장과 인력을 보내는 매장, 요청자와 응답자를 FK로 연결한다. 정원과 결정 시각을 기록한다.
+- field_activities는 직원·배정 기준 매장·생성자를 참조한다. 지원의 경우 support_request_id도 기록한다. active_slot 생성 열과 유일 키는 직원별 일반 업무 하나와 지원 배정 하나를 허용한다. 종료된 행의 슬롯은 NULL이다.
+- stock_fetch_requests에 창고 출발, 확보 불가 뒤 복귀, 해제 시각·처리자·사유를 추가한다. 기존 V1~V13 SQL은 유지한다.
+- 하단 staff_assignments 논리 모델은 지원 요청을 참조하는 field_activities 행에 대응한다.
+
 - 기준일: 2026-11-05 · 목표 DB: MySQL 8.4 / InnoDB / utf8mb4
 - **17개 테이블은 확정된 도메인 구성**이며, 이 문서의 상세 SQL 타입·추가 컬럼·인덱스는 구현 기준안이다.
 - 실제 구현 전 Flyway DDL을 작성하고 MySQL Testcontainers로 검증한다. **이 문서 자체가 이미 실행된 마이그레이션은 아니다.**
@@ -36,9 +43,9 @@ erDiagram
     PRODUCTS ||--o{ PRODUCT_VARIANTS : "옵션"
     PRODUCT_VARIANTS ||--o{ STOCK_RECORDS : "현재 확인값"
     STORAGE_LOCATIONS ||--o{ STOCK_RECORDS : "저장 위치"
-    PRODUCT_VARIANTS ||--o{ STOCK_CHECK_REQUESTS : "확인 요청"
-    STORAGE_LOCATIONS ||--o{ STOCK_CHECK_REQUESTS : "요청 위치"
-    STOCK_CHECK_REQUESTS ||--o| STOCK_VERIFICATIONS : "확인 결과"
+    PRODUCT_VARIANTS ||--o{ STOCK_FETCH_REQUESTS : "가져오기 요청"
+    STORAGE_LOCATIONS ||--o{ STOCK_FETCH_REQUESTS : "요청 위치"
+    STOCK_FETCH_REQUESTS ||--o| STOCK_VERIFICATIONS : "출발 잔여 확인"
     PRODUCT_VARIANTS ||--o{ STOCK_VERIFICATIONS : "확인 이력"
     STORAGE_LOCATIONS ||--o{ STOCK_VERIFICATIONS : "이력 위치"
     USERS ||--o{ NOTIFICATIONS : "수신자"
@@ -178,25 +185,26 @@ erDiagram
         bigint version
         datetime updated_at
     }
-    STOCK_CHECK_REQUESTS {
+    STOCK_FETCH_REQUESTS {
         bigint id PK
         bigint product_variant_id FK
         bigint storage_location_id FK
         bigint requested_by FK
-        bigint requesting_store_id FK
-        bigint responsible_store_id FK
+        bigint destination_store_id FK
+        int requested_quantity
+        int actual_quantity
+        int remaining_quantity
         bigint assigned_to FK
-        string priority
         string status
+        string note
         datetime requested_at
         datetime accepted_at
+        datetime departed_at
         datetime completed_at
-        datetime escalated_at
-        datetime cancelled_at
     }
     STOCK_VERIFICATIONS {
         bigint id PK
-        bigint stock_check_request_id FK
+        bigint stock_fetch_request_id FK
         bigint product_variant_id FK
         bigint storage_location_id FK
         int verified_quantity
@@ -444,37 +452,39 @@ V10 구현: SKU는 `utf8mb4_0900_bin` 비교로 정규화한 실제 문자열을
 | `version` | `BIGINT` | NOT NULL DEFAULT 0 | 낙관적 충돌 검증용(권장) |
 | `updated_at` | `DATETIME(6)` | NOT NULL | 수정 시각 |
 
-### 13. `stock_check_requests` — 재고 확인 업무 요청
+V12(2026-12-10)가 위 컬럼을 구현한다. `(product_variant_id,storage_location_id)` UNIQUE와 옵션·위치·확인자 FK를 적용한다. 확인 수량/시각/확인자는 모두 NULL 또는 모두 NOT NULL이어야 하며 수량·version은 음수 불가다. `version`은 JPA @Version으로 매핑한다. 조회 시 모든 옵션×위치 조합을 사전 생성하지 않으며, 누락된 행은 미확인 DTO로 합성한다. V13의 stock_verifications에서 직접 확인 및 가져오기 출발과 함께 수량 쓰기를 구현한다.
 
-| 컬럼 | MySQL 타입(권장) | 제약 | 의미 |
-|---|---|---|---|
-| `id` | `BIGINT` | PK NOT NULL | 업무 요청 ID |
-| `product_variant_id` | `BIGINT` | NOT NULL FK→product_variants.id | 확인 옵션 |
-| `storage_location_id` | `BIGINT` | NOT NULL FK→storage_locations.id | 대상 물리 위치 |
-| `requested_by` | `BIGINT` | NOT NULL FK→users.id | 요청자 |
-| `requesting_store_id` | `BIGINT` | NOT NULL FK→stores.id | 요청 당시 근무 매장 스냅샷 |
-| `responsible_store_id` | `BIGINT` | NOT NULL FK→stores.id | 담당 매장 스냅샷 |
-| `assigned_to` | `BIGINT` | NULL FK→users.id | 수락 직원 |
-| `priority` | `VARCHAR(24)` | NOT NULL | NORMAL / URGENT |
-| `status` | `VARCHAR(24)` | NOT NULL | REQUESTED / ACCEPTED / COMPLETED / CANCELLED |
-| `requested_at` | `DATETIME(6)` | NOT NULL | 요청 서버 시각 |
-| `accepted_at` | `DATETIME(6)` | NULL | 수락 시각 |
-| `completed_at` | `DATETIME(6)` | NULL | 완료 시각 |
-| `escalated_at` | `DATETIME(6)` | NULL | 미수락 알림 시각 |
-| `cancelled_at` | `DATETIME(6)` | NULL | 취소 시각 |
+### 13. `stock_fetch_requests` — 공용 창고 상품 가져오기 요청(V13)
 
-### 14. `stock_verifications` — 확인 결과의 불변 이력
+| 컬럼 | 타입 | 제약/의미 |
+|---|---|---|
+| id | BIGINT | PK AUTO_INCREMENT |
+| product_variant_id / storage_location_id | BIGINT | NOT NULL FK, 옵션·공용 출발 위치 |
+| requested_by / destination_store_id | BIGINT | NOT NULL FK, 요청자·생성 당시 현재 근무 매장 |
+| requested_quantity | INT | NOT NULL >0, 불변 요청 수량 |
+| actual_quantity | INT NULL | 확보 수량, 0~요청 수량 |
+| remaining_quantity | INT NULL | 출발 시 실제 확인한 창고 잔여 수량>=0 |
+| assigned_to | BIGINT NULL | FK 수락자, 완료자도 이 사용자 |
+| status | VARCHAR(24) | REQUESTED/ACCEPTED/IN_TRANSIT/COMPLETED/UNAVAILABLE |
+| note | VARCHAR(500) NULL | 확보 시 메모 |
+| requested_at | DATETIME(6) | NOT NULL 서버 요청 시각 |
+| accepted_at / departed_at / completed_at | DATETIME(6) NULL | 최초 수락·출발·종료 시각 |
 
-| 컬럼 | MySQL 타입(권장) | 제약 | 의미 |
-|---|---|---|---|
-| `id` | `BIGINT` | PK NOT NULL | 확인 이력 ID |
-| `stock_check_request_id` | `BIGINT` | NULL UNIQUE FK→stock_check_requests.id | 요청 완료 연동; NULL은 향후 수동 확인 허용 |
-| `product_variant_id` | `BIGINT` | NOT NULL FK→product_variants.id | 옵션 스냅샷 |
-| `storage_location_id` | `BIGINT` | NOT NULL FK→storage_locations.id | 위치 스냅샷 |
-| `verified_quantity` | `INT` | NOT NULL | 확인 수량 ≥0 |
-| `verified_by` | `BIGINT` | NOT NULL FK→users.id | 확인 직원 |
-| `verified_at` | `DATETIME(6)` | NOT NULL | 서버 완료 시각 |
-| `note` | `VARCHAR(500)` | NULL | 확인 메모 |
+CHECK로 상태별 담당자·수량·시각 조합 및 시간 순서를 검증한다. 0개 확보는 UNAVAILABLE, 출발 시각 없이 종료한다. 일부 수량도 전달 완료하면 COMPLETED다. 공용 유형·현재 근무 권한은 다른 테이블에 걸친 규칙이므로 서비스 잠금으로 검증한다. 인덱스는 `(destination_store_id,status,id)`, `(assigned_to,status)`, `(requested_by,id)`다.
+
+### 14. `stock_verifications` — 수량 확인의 불변 이력(V13)
+
+| 컬럼 | 타입 | 제약/의미 |
+|---|---|---|
+| id | BIGINT | PK AUTO_INCREMENT |
+| stock_fetch_request_id | BIGINT NULL | UNIQUE FK, 가져오기 출발 연계; 직접 확인은 NULL |
+| product_variant_id / storage_location_id | BIGINT | NOT NULL FK, 확인 옵션·위치 |
+| verified_quantity | INT | NOT NULL >=0, 실제 확인한 수량 |
+| verified_by | BIGINT | NOT NULL FK, 인증된 확인자 |
+| verified_at | DATETIME(6) | NOT NULL 서버 시각(UTC) |
+| note | VARCHAR(500) NULL | 확인 메모 |
+
+V13은 V12의 기존 StockRecord를 수정/초기화하지 않는다. 직접 확인과 출발 시 잔여 확인은 이력 INSERT + StockRecord 갱신을 같은 트랜잭션에 저장한다. 완료는 요청 행의 상태/시각에 기록한다. 기존 단순 확인 요청 테이블은 생성하지 않는다.
 
 ### 15. `notifications` — 개인별 알림함
 
@@ -534,7 +544,7 @@ V10 구현: SKU는 `utf8mb4_0900_bin` 비교로 정규화한 실제 문자열을
 | `staff_assignments(support_request_id,user_id)` | 같은 지원 요청 안에서 중복 배정 차단 | **다른 요청 사이 중복 활성 배정은 못 막음** |
 | `product_variants(sku)` | 상품 옵션 고유 SKU | 정규화된 SKU 비교 필요 |
 | `stock_records(product_variant_id,storage_location_id)` | 한 옵션/물리 위치의 최신 확인값 하나 | 최초 INSERT 경쟁은 충돌 처리 |
-| `stock_verifications(stock_check_request_id)` | 요청당 확인 완료 이력 최대 하나 | `NULL` 여러 행 허용으로 향후 수동 확인 가능 |
+| `stock_verifications(stock_fetch_request_id)` | 가져오기 출발당 잔여 확인 이력 최대 하나 | `NULL` 여러 행 허용으로 향후 수동 확인 가능 |
 | `notifications(event_key)` | 같은 이벤트·수신자 중복 알림 완화 [권장] | 동일 업무의 별도 이벤트마다 다른 키 필요 |
 | `push_subscriptions(endpoint_hash)` | URL TEXT 인덱스 한계 회피 [권장] | 해시 일치 시 endpoint 원문도 대조 |
 | `notification_deliveries(notification_id,subscription_id)` | 알림-브라우저 조합별 전송 작업 하나 | 네트워크 중복 전송 자체는 방지하지 못함 |
@@ -574,8 +584,8 @@ CREATE UNIQUE INDEX uk_schedule_user_active_date
 | `product_variants` | `(product_id,active)` | 상품별 옵션 |
 | `storage_locations` | `(active,id)`, `(type,active,id)`, `(store_id,active,id)` | 활성·유형·매장별 ID 페이지 |
 | `stock_records` | `UNIQUE (product_variant_id,storage_location_id)` | 마지막 확인값 |
-| `stock_check_requests` | `(responsible_store_id,status,requested_at,id)` | 매장 미처리 요청 목록/에스컬레이션 |
-| `stock_check_requests` | `(requested_by,requested_at,id)` | 내 요청 |
+| `stock_fetch_requests` | `(destination_store_id,status,id)` | 매장 미처리 요청 목록/에스컬레이션 |
+| `stock_fetch_requests` | `(requested_by,id)` | 내 요청 |
 | `stock_verifications` | `(product_variant_id,storage_location_id,verified_at,id)` | 옵션·위치별 확인 이력 |
 | `notifications` | `(recipient_id,created_at,id)` | 알림함 최신순 |
 | `notifications` | `(recipient_id,read_at)` | 미읽음 집계 |
@@ -595,9 +605,9 @@ CREATE UNIQUE INDEX uk_schedule_user_active_date
 4. `support_requests`: `requested_count > 0`, `requesting_store_id <> target_store_id`.
 5. `stock_verifications.verified_quantity >= 0`; `stock_records.last_verified_quantity IS NULL OR >=0`.
 6. `attendances`: checkOutAt이 존재하면 checkOutAt >= checkInAt. APPROVED이면 checkOutAt·recordedCheckOutAt·approvedBy·approvedAt 모두 존재. **30분 경계 검증은 Asia/Seoul 변환 후 서비스에서 수행**.
-7. `stock_check_requests`: ACCEPTED라면 assignedTo/acceptedAt 필수, COMPLETED라면 completedAt 필수. UPDATE에서는 담당자·상태·근무 자격 검증을 함께 수행.
+7. `stock_fetch_requests`: 상태별 담당자/실제·잔여 수량/수락·출발·완료 시각 조합과 시간 순서를 CHECK로 검증한다. 공용 출발지와 수락자 본인 완료는 서비스가 검증한다.
 8. NotificationDelivery: `attempt_count >= 0`, 선점 토큰/만료는 PROCESSING에만 유효, 최종 SENT에는 sentAt 필수.
-9. `StockRecord` 직접 수정 공개 API는 금지. 완료 명령에 의해 검증 이력과 같이 변경.
+9. `StockRecord` 직접 수정 API는 두지 않는다. 직접 확인 또는 가져오기 출발 명령이 불변 확인 이력과 같이 갱신한다.
 10. UNIQUE가 있어도 **여러 행을 합산하는 지원 정원** 및 **서로 다른 요청에 대한 직원 중복 활성 배정**은 행 잠금과 서비스 검증으로 처리.
 
 ## 7. 초기값/시드 데이터 정책
@@ -615,7 +625,7 @@ CREATE UNIQUE INDEX uk_schedule_user_active_date
 1. `stores` → `users` → `auth_sessions` (users 자기 참조 승인 FK는 별도 ALTER 가능).
 2. `work_schedules` → `attendances` → `checkout_notices`.
 3. `support_requests` → `staff_assignments`.
-4. `products` → `product_variants` → `storage_locations` → `stock_records` → `stock_check_requests` → `stock_verifications`.
+4. `products` → `product_variants` → `storage_locations` → `stock_records` → `stock_fetch_requests` → `stock_verifications`.
 5. `notifications` → `push_subscriptions` → `notification_deliveries`.
 6. FK와 UNIQUE, 인덱스, CHECK, 초기 공용 창고/매장 마스터 데이터를 별도 버전에서 검증한다.
 
@@ -626,7 +636,7 @@ Flyway 적용 후에는 `spring.jpa.hibernate.ddl-auto=validate`를 사용한다
 - `work_schedules.end_at=null` 및 09:00~19:00 일정, 취소 이력과 활성 일정 유일성.
 - 같은 직원/날짜를 두 트랜잭션이 동시에 등록할 때 정확히 하나만 성공.
 - StockRecord의 `NULL`/0/양수 및 공용 창고의 단일 레코드.
-- StockVerification에서 같은 요청 ID 2회 완료 시 UNIQUE 충돌, 원자적 롤백.
+- StockVerification에서 같은 가져오기 출발 요청 ID 중복 저장 시 UNIQUE 충돌, 원자적 롤백.
 - 지원 요청 정원 초과 및 서로 다른 두 요청의 동일 직원 중복 활성 배정.
 - Web Push endpoint 해시 중복 등록/다른 사용자 소유권 충돌.
 - NotificationDelivery 작업자 선점/만료/재시도 동작.
